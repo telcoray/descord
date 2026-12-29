@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   rustCore,
+  type StealthAnnouncement,
   type StoredContact,
   type StoredMessage,
 } from "../lib/tauri";
@@ -10,17 +11,44 @@ interface ChatPageProps {
   contact: StoredContact | null;
 }
 
+const STEALTH_NOTICE_PREFIX = "[ERC-5564 Stealth Payment Notice]";
+
+function parseStealthNotice(content: string): StealthAnnouncement | null {
+  if (!content.startsWith(STEALTH_NOTICE_PREFIX)) return null;
+  const addrMatch = content.match(/address=(\S+)/);
+  const ephMatch = content.match(/ephemeral=(\S+)/);
+  const tagMatch = content.match(/view_tag=(\d+)/);
+  const metaMatch = content.match(/meta=(.+)$/);
+  if (!addrMatch || !ephMatch || !tagMatch) return null;
+
+  const metaVal = metaMatch?.[1]?.trim();
+  return {
+    scheme_id: 1,
+    stealth_address: addrMatch[1],
+    ephemeral_pub_key: ephMatch[1],
+    view_tag: Number(tagMatch[1]) || 0,
+    metadata: metaVal && metaVal !== "-" ? metaVal : null,
+  };
+}
+
 export function ChatPage({ peerId, contact }: ChatPageProps) {
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const endRef = useRef<HTMLDivElement>(null);
 
+  // Contextual In-Chat Private Payment composer
+  const [payOpen, setPayOpen] = useState(false);
+  const [payMetaUri, setPayMetaUri] = useState("");
+  const [payHint, setPayHint] = useState("10 USDC");
+  const [payBusy, setPayBusy] = useState(false);
+
+  const endRef = useRef<HTMLDivElement>(null);
   const peerLabel = contact?.identity.display_name || peerId.slice(0, 12);
 
   useEffect(() => {
     setError(null);
+    setPayOpen(false);
     rustCore
       .getMessages(peerId)
       .then(setMessages)
@@ -58,8 +86,32 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
     }
   };
 
+  const handleSendStealthNotice = async (e: FormEvent) => {
+    e.preventDefault();
+    const uri = payMetaUri.trim();
+    if (!uri || payBusy) return;
+    setError(null);
+    setPayBusy(true);
+    try {
+      await rustCore.sendStealthPaymentNotice(
+        peerId,
+        uri,
+        payHint.trim() || undefined
+      );
+      const updated = await rustCore.getMessages(peerId);
+      setMessages(updated);
+      setPayOpen(false);
+      setPayMetaUri("");
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setPayBusy(false);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col">
+      {/* Header */}
       <div className="flex h-12 flex-shrink-0 items-center justify-between border-b border-dc-border-subtle px-5">
         <div className="flex items-center gap-2.5">
           <span className="text-base font-semibold text-white">
@@ -69,10 +121,61 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
             {peerId.slice(0, 12)}...
           </span>
         </div>
-        <span className="rounded bg-dc-brand/25 px-2.5 py-1 text-xs font-semibold text-white">
-          Sealed Sender · E2EE P2P
-        </span>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPayOpen((v) => !v)}
+            className="rounded-lg bg-dc-green px-3 py-1 text-xs font-semibold text-white hover:bg-dc-green-hover cursor-pointer"
+          >
+            {payOpen ? "Close Payment" : "Pay Privately"}
+          </button>
+          <span className="rounded bg-dc-brand/25 px-2.5 py-1 text-xs font-semibold text-white">
+            E2EE P2P
+          </span>
+        </div>
       </div>
+
+      {/* Inline Private Payment Drawer */}
+      {payOpen && (
+        <form
+          onSubmit={handleSendStealthNotice}
+          className="border-b border-dc-border-subtle bg-dc-bg-sidebar px-5 py-4 space-y-3"
+        >
+          <div>
+            <h3 className="text-xs font-bold uppercase tracking-wide text-white">
+              Send Private Stealth Payment Notice to @{peerLabel}
+            </h3>
+            <p className="text-xs text-dc-text-muted mt-0.5">
+              Derives a fresh one-time ERC-5564 address and shares the payment notice inside this encrypted chat.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <input
+              type="text"
+              value={payMetaUri}
+              onChange={(e) => setPayMetaUri(e.target.value)}
+              placeholder="Recipient st:eth:0x... stealth meta-address"
+              className="md:col-span-2 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3 py-2 font-mono text-xs text-white placeholder:text-dc-text-faint outline-none focus:border-dc-brand"
+            />
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={payHint}
+                onChange={(e) => setPayHint(e.target.value)}
+                placeholder="Note (e.g. 25 USDC)"
+                className="flex-1 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3 py-2 text-xs text-white placeholder:text-dc-text-faint outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!payMetaUri.trim() || payBusy}
+                className="rounded-lg bg-dc-green px-3.5 py-2 text-xs font-semibold text-white hover:bg-dc-green-hover disabled:opacity-40 cursor-pointer whitespace-nowrap"
+              >
+                {payBusy ? "Sending..." : "Send Notice"}
+              </button>
+            </div>
+          </div>
+        </form>
+      )}
 
       {error && (
         <div className="border-b border-dc-red/40 bg-red-950/60 px-5 py-2 text-xs text-red-100">
@@ -80,6 +183,7 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
         </div>
       )}
 
+      {/* Message Feed */}
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3">
         {messages.length === 0 ? (
           <div className="rounded-xl border border-dc-border-subtle bg-dc-bg-sidebar p-5">
@@ -87,34 +191,46 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
               Encrypted P2P chat with {peerLabel}
             </h2>
             <p className="mt-1 text-xs text-dc-text-muted">
-              Messages are sealed with X25519 + ChaCha20-Poly1305 + Ed25519 and routed directly over Iroh QUIC (or Tor SOCKS5).
+              Messages are end-to-end encrypted with Sealed Sender and sent directly over Iroh QUIC. Use{" "}
+              <strong className="text-white">Pay Privately</strong> above to send an unlinkable stealth payment notice.
             </p>
           </div>
         ) : (
-          messages.map((m) => (
-            <div key={m.id} className="flex items-start gap-3">
-              <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-dc-brand text-xs font-bold text-white">
-                {(m.outgoing ? "Y" : peerLabel[0]).toUpperCase()}
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-sm font-semibold text-white">
-                    {m.outgoing ? "You" : peerLabel}
-                  </span>
-                  <span className="text-xs text-dc-text-muted">
-                    {new Date(m.timestamp).toLocaleTimeString()}
-                  </span>
+          messages.map((m) => {
+            const stealthNotice = parseStealthNotice(m.content);
+            return (
+              <div key={m.id} className="flex items-start gap-3">
+                <div className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-full bg-dc-brand text-xs font-bold text-white">
+                  {(m.outgoing ? "Y" : peerLabel[0]).toUpperCase()}
                 </div>
-                <p className="mt-0.5 text-sm text-dc-text-normal whitespace-pre-wrap break-words">
-                  {m.content}
-                </p>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline gap-2">
+                    <span className="text-sm font-semibold text-white">
+                      {m.outgoing ? "You" : peerLabel}
+                    </span>
+                    <span className="text-xs text-dc-text-muted">
+                      {new Date(m.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                  {stealthNotice ? (
+                    <StealthPaymentCard
+                      notice={stealthNotice}
+                      outgoing={m.outgoing}
+                    />
+                  ) : (
+                    <p className="mt-0.5 text-sm text-dc-text-normal whitespace-pre-wrap break-words">
+                      {m.content}
+                    </p>
+                  )}
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         )}
         <div ref={endRef} />
       </div>
 
+      {/* Composer */}
       <form onSubmit={handleSend} className="flex-shrink-0 px-5 pb-4 pt-2">
         <div className="flex items-center gap-2 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3.5 py-2">
           <input
@@ -134,6 +250,92 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
           </button>
         </div>
       </form>
+    </div>
+  );
+}
+
+function StealthPaymentCard({
+  notice,
+  outgoing,
+}: {
+  notice: StealthAnnouncement;
+  outgoing: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
+  const [verifyMsg, setVerifyMsg] = useState<string | null>(null);
+
+  const handleCopy = async () => {
+    await navigator.clipboard.writeText(notice.stealth_address);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+
+  const handleVerify = async () => {
+    try {
+      const owned = await rustCore.scanStealthAnnouncements([notice]);
+      setVerifyMsg(
+        owned.length > 0
+          ? "Owned by your local vault (private key derivable)."
+          : "Not owned by this vault."
+      );
+    } catch (err) {
+      setVerifyMsg(String(err));
+    }
+  };
+
+  return (
+    <div className="mt-1.5 max-w-lg rounded-xl border border-dc-green/40 bg-dc-bg-sidebar p-3.5 space-y-2 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-bold text-white">
+          {outgoing ? "Private Payment Sent" : "Private Payment Received"}
+          {notice.metadata ? ` · ${notice.metadata}` : ""}
+        </span>
+        <span className="rounded bg-dc-green/20 px-2 py-0.5 text-[10px] font-bold uppercase text-green-200">
+          ERC-5564
+        </span>
+      </div>
+
+      <div className="rounded-lg bg-dc-bg-darkest px-3 py-2 font-mono text-xs text-dc-text-normal break-all">
+        {notice.stealth_address}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="rounded-lg bg-dc-bg-darkest px-2.5 py-1 text-xs font-semibold text-white hover:bg-dc-bg-hover cursor-pointer"
+        >
+          {copied ? "Copied!" : "Copy Address"}
+        </button>
+        {!outgoing && (
+          <button
+            type="button"
+            onClick={handleVerify}
+            className="rounded-lg bg-dc-brand px-2.5 py-1 text-xs font-semibold text-white hover:bg-dc-brand-hover cursor-pointer"
+          >
+            Verify with My Vault
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setShowDetails((v) => !v)}
+          className="text-xs font-medium text-dc-text-link hover:underline cursor-pointer"
+        >
+          {showDetails ? "Hide details" : "Technical details"}
+        </button>
+      </div>
+
+      {verifyMsg && (
+        <div className="text-xs font-medium text-green-200">{verifyMsg}</div>
+      )}
+
+      {showDetails && (
+        <div className="rounded-lg bg-dc-bg-darkest p-2.5 font-mono text-[11px] text-dc-text-muted space-y-1 break-all">
+          <div>View Tag: {notice.view_tag}</div>
+          <div>Ephemeral PubKey: {notice.ephemeral_pub_key}</div>
+        </div>
+      )}
     </div>
   );
 }

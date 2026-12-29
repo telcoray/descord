@@ -95,7 +95,7 @@ This document outlines the phased development plan to evolve **Descord** from a 
 
 ---
 
-## Phase 6 — Usability, Accessibility & Human-Friendly Privacy UX (In Progress)
+## Phase 6 — Usability, Accessibility & Human-Friendly Privacy UX (Completed)
 
 **Goal:** Make Descord intuitive and approachable for everyday users without sacrificing cryptographic rigor or power-user controls.
 
@@ -107,8 +107,8 @@ This document outlines the phased development plan to evolve **Descord** from a 
   - Split `WalletDeFiPage` into **Send & Receive**, **Private Swap**, and **Advanced & Verification** tabs with exact `BigInt` `ETH`/`USDC` decimal formatting and 1-click fee presets (*Slow / Standard / Fast*).
 - [x] **1-Click Privacy & Tor Presets + Status Indicators**:
   - Added 3 ready-made privacy profiles (*Fast P2P*, *Balanced Privacy*, *Maximum Privacy / Tor*) in `PrivacySettingsPage` with collapsible advanced controls.
-- [ ] **Contextual In-Chat Payments & Readable System Cards**:
-  - Add a quick "Send Private Payment" action directly inside `ChatPage` and render incoming ERC-5564 payment notices as clean, human-readable cards.
+- [x] **Contextual In-Chat Payments & Readable System Cards**:
+  - Added a **Pay Privately** drawer inside `ChatPage` (`send_stealth_payment_notice`) and automatic rich payment cards for incoming/outgoing ERC-5564 notices with one-click address copy, vault ownership verification, and collapsible technical details.
 
 ---
 
