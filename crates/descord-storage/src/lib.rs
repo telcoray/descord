@@ -49,6 +49,15 @@ pub struct StoredContact {
     pub added_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDeliveryStatus {
+    Queued,
+    #[default]
+    Sent,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub id: Uuid,
@@ -57,6 +66,8 @@ pub struct StoredMessage {
     pub content: String,
     pub timestamp: DateTime<Utc>,
     pub outgoing: bool,
+    #[serde(default)]
+    pub delivery_status: MessageDeliveryStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +85,8 @@ pub struct StoredGroupMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingOutboundMessage {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<Uuid>,
     pub peer_id: String,
     pub endpoint: String,
     pub sealed_envelope_json: String,
@@ -337,6 +350,23 @@ impl EncryptedStore {
         content: String,
         outgoing: bool,
     ) -> Result<StoredMessage> {
+        self.append_message_with_status(
+            peer_id,
+            sender_peer_id,
+            content,
+            outgoing,
+            MessageDeliveryStatus::Sent,
+        )
+    }
+
+    pub fn append_message_with_status(
+        &mut self,
+        peer_id: &str,
+        sender_peer_id: String,
+        content: String,
+        outgoing: bool,
+        delivery_status: MessageDeliveryStatus,
+    ) -> Result<StoredMessage> {
         let msg = StoredMessage {
             id: Uuid::new_v4(),
             peer_id: peer_id.to_string(),
@@ -344,6 +374,7 @@ impl EncryptedStore {
             content,
             timestamp: Utc::now(),
             outgoing,
+            delivery_status,
         };
         self.messages
             .entry(peer_id.to_string())
@@ -351,6 +382,27 @@ impl EncryptedStore {
             .push(msg.clone());
         self.flush()?;
         Ok(msg)
+    }
+
+    pub fn update_message_status(
+        &mut self,
+        peer_id: &str,
+        message_id: Uuid,
+        status: MessageDeliveryStatus,
+    ) -> Result<Option<StoredMessage>> {
+        let mut updated = None;
+        if let Some(list) = self.messages.get_mut(peer_id) {
+            if let Some(msg) = list.iter_mut().find(|m| m.id == message_id) {
+                if msg.delivery_status != status {
+                    msg.delivery_status = status;
+                    updated = Some(msg.clone());
+                }
+            }
+        }
+        if updated.is_some() {
+            self.flush()?;
+        }
+        Ok(updated)
     }
 
     pub fn get_messages(&self, peer_id: &str) -> Vec<StoredMessage> {
@@ -492,12 +544,14 @@ impl EncryptedStore {
 
     pub fn enqueue_outbound(
         &mut self,
+        message_id: Option<Uuid>,
         peer_id: String,
         endpoint: String,
         sealed_envelope_json: String,
     ) -> Result<PendingOutboundMessage> {
         let item = PendingOutboundMessage {
             id: Uuid::new_v4(),
+            message_id,
             peer_id,
             endpoint,
             sealed_envelope_json,
@@ -522,13 +576,16 @@ impl EncryptedStore {
         Ok(())
     }
 
-    /// Record a failed delivery. The message stays queued until it is delivered.
-    pub fn bump_pending_outbound_attempt(&mut self, id: Uuid) -> Result<()> {
+    /// Record a failed delivery and return the updated attempt count.
+    /// The message stays queued until it is delivered.
+    pub fn bump_pending_outbound_attempt(&mut self, id: Uuid) -> Result<u32> {
+        let mut attempts = 0;
         if let Some(item) = self.pending_outbound.iter_mut().find(|m| m.id == id) {
             item.attempts = item.attempts.saturating_add(1);
+            attempts = item.attempts;
             self.flush()?;
         }
-        Ok(())
+        Ok(attempts)
     }
 }
 
@@ -619,8 +676,22 @@ mod tests {
 
         let a1 = alice.ratchet_encrypt(&bob_id.peer_id, b"a1").unwrap().unwrap();
         let b1 = bob.ratchet_encrypt(&alice_id.peer_id, b"b1").unwrap().unwrap();
+        let saved_msg = alice
+            .append_message_with_status(
+                &bob_id.peer_id,
+                alice_id.peer_id.clone(),
+                "a1".into(),
+                true,
+                MessageDeliveryStatus::Queued,
+            )
+            .unwrap();
         let queued = alice
-            .enqueue_outbound(bob_id.peer_id.clone(), "127.0.0.1:9001".into(), "{}".into())
+            .enqueue_outbound(
+                Some(saved_msg.id),
+                bob_id.peer_id.clone(),
+                "127.0.0.1:9001".into(),
+                "{}".into(),
+            )
             .unwrap();
         for _ in 0..100 {
             alice.bump_pending_outbound_attempt(queued.id).unwrap();
@@ -629,6 +700,17 @@ mod tests {
 
         let mut alice = EncryptedStore::open(dir.join("alice"), "pw").unwrap();
         assert_eq!(alice.list_pending_outbound()[0].attempts, 101);
+        assert_eq!(
+            alice.get_messages(&bob_id.peer_id)[0].delivery_status,
+            MessageDeliveryStatus::Queued
+        );
+        alice
+            .update_message_status(&bob_id.peer_id, saved_msg.id, MessageDeliveryStatus::Sent)
+            .unwrap();
+        assert_eq!(
+            alice.get_messages(&bob_id.peer_id)[0].delivery_status,
+            MessageDeliveryStatus::Sent
+        );
         assert_eq!(alice.ratchet_decrypt(&bob_id, &b1).unwrap(), b"b1");
         assert_eq!(bob.ratchet_decrypt(&alice_id, &a1).unwrap(), b"a1");
         assert_delivers(&mut alice, &mut bob, "a2");

@@ -22,6 +22,8 @@ export interface StoredContact {
   added_at: string;
 }
 
+export type MessageDeliveryStatus = "queued" | "sent" | "failed";
+
 export interface StoredMessage {
   id: string;
   peer_id: string;
@@ -29,6 +31,7 @@ export interface StoredMessage {
   content: string;
   timestamp: string;
   outgoing: boolean;
+  delivery_status?: MessageDeliveryStatus;
 }
 
 export interface StoredGroupMessage {
@@ -235,6 +238,8 @@ export const rustCore = {
     invokeRust<StoredMessage[]>("get_messages", { peerId }),
   sendP2pMessage: (peerId: string, content: string) =>
     invokeRust<StoredMessage>("send_p2p_message", { peerId, content }),
+  retryQueuedMessages: (peerId?: string) =>
+    invokeRust<number>("retry_queued_messages", { peerId: peerId ?? null }),
   getPrivacySettings: () => invokeRust<PrivacySettings>("get_privacy_settings"),
   updatePrivacySettings: (settings: PrivacySettings) =>
     invokeRust<PrivacySettings>("update_privacy_settings", { settings }),
@@ -364,6 +369,8 @@ export const rustCore = {
     }),
   onIncomingMessage: (handler: (msg: StoredMessage) => void) =>
     listenTauriEvent<StoredMessage>("descord://incoming-message", handler),
+  onMessageStatusUpdated: (handler: (msg: StoredMessage) => void) =>
+    listenTauriEvent<StoredMessage>("descord://message-status-updated", handler),
   onIncomingGroupMessage: (handler: (msg: StoredGroupMessage) => void) =>
     listenTauriEvent<StoredGroupMessage>("descord://incoming-group-message", handler),
   onGroupUpdated: (handler: (group: GroupInfo) => void) =>

@@ -35,6 +35,7 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Contextual In-Chat Private Payment composer
@@ -54,14 +55,37 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
       .then(setMessages)
       .catch((err) => setError(String(err)));
 
-    const unlisten = rustCore.onIncomingMessage((msg) => {
+    const unlistenIncoming = rustCore.onIncomingMessage((msg) => {
       if (msg.peer_id !== peerId) return;
       setMessages((prev) =>
         prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]
       );
     });
-    return unlisten;
+    const unlistenStatus = rustCore.onMessageStatusUpdated((updated) => {
+      if (updated.peer_id !== peerId) return;
+      setMessages((prev) =>
+        prev.map((m) => (m.id === updated.id ? updated : m))
+      );
+    });
+    return () => {
+      unlistenIncoming();
+      unlistenStatus();
+    };
   }, [peerId]);
+
+  const handleRetryQueued = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await rustCore.retryQueuedMessages(peerId);
+      const refreshed = await rustCore.getMessages(peerId);
+      setMessages(refreshed);
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setRetrying(false);
+    }
+  };
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -204,13 +228,20 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
                   {(m.outgoing ? "Y" : peerLabel[0]).toUpperCase()}
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-baseline gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-white">
                       {m.outgoing ? "You" : peerLabel}
                     </span>
                     <span className="text-xs text-dc-text-muted">
                       {new Date(m.timestamp).toLocaleTimeString()}
                     </span>
+                    {m.outgoing && (
+                      <DeliveryBadge
+                        status={m.delivery_status ?? "sent"}
+                        retrying={retrying}
+                        onRetry={handleRetryQueued}
+                      />
+                    )}
                   </div>
                   {stealthNotice ? (
                     <StealthPaymentCard
@@ -251,6 +282,56 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
         </div>
       </form>
     </div>
+  );
+}
+
+function DeliveryBadge({
+  status,
+  retrying,
+  onRetry,
+}: {
+  status: "queued" | "sent" | "failed";
+  retrying: boolean;
+  onRetry: () => void;
+}) {
+  if (status === "sent") {
+    return (
+      <span className="rounded bg-green-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-green-200">
+        Sent
+      </span>
+    );
+  }
+  if (status === "queued") {
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+          Queued · retrying
+        </span>
+        <button
+          type="button"
+          disabled={retrying}
+          onClick={onRetry}
+          className="text-[11px] font-semibold text-dc-text-link hover:underline disabled:opacity-40 cursor-pointer"
+        >
+          Retry now
+        </button>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <span className="rounded bg-red-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-red-200">
+        Delivery failed
+      </span>
+      <button
+        type="button"
+        disabled={retrying}
+        onClick={onRetry}
+        className="text-[11px] font-semibold text-dc-text-link hover:underline disabled:opacity-40 cursor-pointer"
+      >
+        {retrying ? "Retrying..." : "Retry"}
+      </button>
+    </span>
   );
 }
 
