@@ -72,6 +72,16 @@ cd src-tauri
 cargo tauri build
 ```
 
+### Windows release executable
+
+Use this script for anything you publish. A plain build embeds local paths, including your Windows user name; the script removes them, checks the result and prints its SHA-256.
+
+```powershell
+.\scripts\build-release.ps1
+```
+
+To check an existing file: `.\scripts\build-release.ps1 -Check path\to\file.exe`
+
 ---
 
 ## Testing & Quality Checks
