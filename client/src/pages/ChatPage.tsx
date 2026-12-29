@@ -288,13 +288,16 @@ function StealthPaymentCard({
     <div className="mt-1.5 max-w-lg rounded-xl border border-dc-green/40 bg-dc-bg-sidebar p-3.5 space-y-2 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="font-bold text-white">
-          {outgoing ? "Private Payment Sent" : "Private Payment Received"}
+          {outgoing ? "Stealth Address Shared (Notice Only)" : "Stealth Notice Received (Off-Chain)"}
           {notice.metadata ? ` · ${notice.metadata}` : ""}
         </span>
         <span className="rounded bg-dc-green/20 px-2 py-0.5 text-[10px] font-bold uppercase text-green-200">
           ERC-5564
         </span>
       </div>
+      <p className="text-[11px] text-dc-text-muted">
+        Off-chain payment notice only — send on-chain ETH/tokens separately from Private Wallet.
+      </p>
 
       <div className="rounded-lg bg-dc-bg-darkest px-3 py-2 font-mono text-xs text-dc-text-normal break-all">
         {notice.stealth_address}

@@ -90,6 +90,17 @@ cd client && npm run build
 
 ---
 
+## Current Capabilities vs. Known Limitations
+
+| Area | Implemented Today | Known Limitations / Planned |
+| --- | --- | --- |
+| **1:1 & Group E2EE** | Local Argon2id vault (cached key), X3DH + Double Ratchet, Sealed Sender with strict `peer_id` verification, epoch-based group encryption with member-only rotation, offline outbound retry queue, periodic cover chaff | No multi-device sync yet; offline retry requires sender app to be open |
+| **P2P Transport** | Iroh 1.x QUIC (`iroh://`) with NAT traversal + relays, plus Tor SOCKS5 for `.onion` / TCP endpoints | `iroh://` QUIC does not route over Tor SOCKS5 yet (relays/peers can see IP unless using `.onion` endpoints) |
+| **Web3 & Stealth** | Decoupled primary EOA vs ERC-5564 stealth keys, pure-Rust EIP-1559 signing, HTTPS/Tor Private Mempool broadcast, stealth sweep signing (`sign_stealth_sweep_tx`), in-chat off-chain payment notices | No automatic background on-chain stealth scanner daemon yet |
+| **Shielded Pool & Light Client** | Local UTXO commitment/nullifier simulator, depth-20 Merkle proofs, ABI calldata encoders, EIP-1186 MPT proof-chain check | Shielded swaps are local simulation only (no live ZK prover/contracts yet); EIP-1186 currently checks against RPC-supplied `stateRoot` (full Helios Beacon sync committee planned) |
+
+---
+
 ## Security Notice
 
 Descord is under active development. Do **not** use mainnet funds until an external threat-model review and cryptographic audit have been completed.

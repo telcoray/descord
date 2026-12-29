@@ -155,7 +155,7 @@ export function PrivacySettingsPage() {
       id: "max_tor",
       title: "Maximum Privacy (Tor)",
       badge: "Requires Tor",
-      desc: "Routes TCP/RPC traffic through local Tor SOCKS5 (127.0.0.1:9050) and enforces Private Mempool only.",
+      desc: "Routes RPC, Private Mempool, and TCP/.onion endpoints via local Tor SOCKS5 (127.0.0.1:9050). Note: iroh:// QUIC uses direct/relay UDP, not Tor SOCKS5.",
     },
   ];
 

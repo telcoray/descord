@@ -1,14 +1,18 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use descord_crypto::{
     e2ee::decrypt_message,
     group::GroupState,
     identity::{ContactTicket, PeerIdentity},
     ratchet::RatchetSession,
-    sealed::{seal_message, unseal_message, SealedPayload},
+    sealed::{seal_message, unseal_message, SealedEnvelope, SealedPayload},
 };
-use descord_net::{privacy::PrivacyTransportConfig, IrohNode, IrohSender, PeerNode, WirePacket};
+use descord_net::{
+    privacy::{generate_cover_chaff, PrivacyTransportConfig},
+    IrohNode, IrohSender, PeerNode, WirePacket,
+};
 use descord_storage::{
     EncryptedStore, StoredContact, StoredGroupMessage, StoredMessage, StoredPrivacySettings,
 };
@@ -226,6 +230,81 @@ async fn send_wire_packet(
     }
 }
 
+fn spawn_background_delivery_and_chaff(
+    store_arc: Arc<Mutex<Option<EncryptedStore>>>,
+    iroh_sender_arc: Arc<Mutex<Option<IrohSender>>>,
+) {
+    tauri::async_runtime::spawn(async move {
+        let mut tick: u64 = 0;
+        let mut interval = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            interval.tick().await;
+            tick = tick.wrapping_add(1);
+
+            let (pending, transport_cfg, chaff_target, chaff_secs) = {
+                let guard = store_arc.lock().await;
+                let Some(store) = guard.as_ref() else {
+                    continue;
+                };
+                let cfg = to_transport_config(store.privacy_settings());
+                let chaff_secs = store.privacy_settings().cover_traffic_interval_secs;
+                let contacts = store.list_contacts();
+                let target = if !contacts.is_empty() {
+                    contacts[(tick as usize) % contacts.len()].endpoint.clone()
+                } else {
+                    None
+                };
+                (store.list_pending_outbound(), cfg, target, chaff_secs)
+            };
+
+            let sender_opt = iroh_sender_arc.lock().await.clone();
+
+            // 1. Retry queued offline messages
+            for item in pending {
+                let Ok(env) = serde_json::from_str::<SealedEnvelope>(&item.sealed_envelope_json)
+                else {
+                    let mut guard = store_arc.lock().await;
+                    if let Some(store) = guard.as_mut() {
+                        let _ = store.remove_pending_outbound(item.id);
+                    }
+                    continue;
+                };
+
+                let pkt = WirePacket::Sealed(env);
+                let send_res = if let Some(sender) = sender_opt.as_ref() {
+                    sender.send_packet(&item.endpoint, &pkt, &transport_cfg).await
+                } else {
+                    PeerNode::send_packet(&item.endpoint, &pkt, &transport_cfg).await
+                };
+
+                let mut guard = store_arc.lock().await;
+                if let Some(store) = guard.as_mut() {
+                    if send_res.is_ok() {
+                        let _ = store.remove_pending_outbound(item.id);
+                    } else {
+                        let _ = store.bump_pending_outbound_attempt(item.id, 48);
+                    }
+                }
+            }
+
+            // 2. Periodic cover-traffic chaff when enabled
+            if let (Some(secs), Some(ep)) = (chaff_secs, chaff_target) {
+                let every_ticks = (secs / 15).max(1);
+                if tick.is_multiple_of(every_ticks) {
+                    let chaff = WirePacket::CoverChaff(generate_cover_chaff(
+                        transport_cfg.packet_pad_bytes,
+                    ));
+                    if let Some(sender) = sender_opt.as_ref() {
+                        let _ = sender.send_packet(&ep, &chaff, &transport_cfg).await;
+                    } else {
+                        let _ = PeerNode::send_packet(&ep, &chaff, &transport_cfg).await;
+                    }
+                }
+            }
+        }
+    });
+}
+
 async fn start_p2p_listener(
     app: AppHandle,
     state: &AppState,
@@ -239,6 +318,7 @@ async fn start_p2p_listener(
     }
 
     let store_arc = Arc::clone(&state.store);
+    let iroh_arc = Arc::clone(&state.iroh_sender);
 
     match IrohNode::bind(Some(transport_key)).await {
         Ok(mut node) => {
@@ -246,6 +326,9 @@ async fn start_p2p_listener(
             let endpoint = node.endpoint_string().map_err(|e| e.to_string())?;
             *state.iroh_sender.lock().await = Some(sender);
             *state.endpoint.lock().await = Some(endpoint.clone());
+
+            let bg_store = Arc::clone(&store_arc);
+            spawn_background_delivery_and_chaff(bg_store, iroh_arc);
 
             tauri::async_runtime::spawn(async move {
                 while let Some(packet) = node.recv_packet().await {
@@ -262,6 +345,9 @@ async fn start_p2p_listener(
                 .map_err(|e| e.to_string())?;
             let endpoint = node.endpoint_string();
             *state.endpoint.lock().await = Some(endpoint.clone());
+
+            let bg_store = Arc::clone(&store_arc);
+            spawn_background_delivery_and_chaff(bg_store, iroh_arc);
 
             tauri::async_runtime::spawn(async move {
                 while let Some(packet) = node.recv_packet().await {
@@ -414,20 +500,22 @@ async fn send_p2p_message(
         (sealed, endpoint, store.public_identity().peer_id, cfg)
     };
 
-    let iroh_sender = state.iroh_sender.lock().await.clone();
-    if let Some(sender) = iroh_sender {
-        sender
-            .send_sealed(&endpoint, &sealed_env, &transport_cfg)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else {
-        PeerNode::send_sealed(&endpoint, &sealed_env, &transport_cfg)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
+    let send_res = send_wire_packet(
+        &state,
+        &endpoint,
+        &WirePacket::Sealed(sealed_env.clone()),
+        &transport_cfg,
+    )
+    .await;
 
     let mut guard = state.store.lock().await;
     let store = guard.as_mut().ok_or("Vault is locked")?;
+    if let Err(err) = send_res {
+        warn!("Peer {peer_id} unreachable ({err}); queuing encrypted message for automatic retry");
+        if let Ok(env_json) = serde_json::to_string(&sealed_env) {
+            let _ = store.enqueue_outbound(peer_id.clone(), endpoint, env_json);
+        }
+    }
     store
         .append_message(&peer_id, self_peer_id, trimmed.to_string(), true)
         .map_err(|e| e.to_string())

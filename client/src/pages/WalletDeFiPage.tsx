@@ -492,10 +492,10 @@ export function WalletDeFiPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-bold text-white">
-                    Shielded Pool Balance &amp; Private Swap
+                    Local Shielded Pool Simulator (UTXO)
                   </h2>
                   <p className="text-xs text-dc-text-muted mt-0.5">
-                    Shielded tokens stay hidden inside encrypted UTXO notes so swaps never expose your wallet address.
+                    Local commitment/nullifier UTXO ledger for prototyping private swaps. On-chain ZK circuit proving &amp; pool contracts are not yet wired.
                   </p>
                 </div>
                 <div className="rounded-lg bg-dc-bg-darkest px-4 py-2 text-right">
@@ -613,10 +613,10 @@ export function WalletDeFiPage() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="text-sm font-bold text-white">
-                      Trustless State Verification (Helios EIP-1186)
+                      EIP-1186 Account Proof Verification
                     </h2>
                     <p className="text-xs text-dc-text-muted mt-0.5">
-                      Cryptographically verifies your on-chain balance against the block header&apos;s state root so an RPC provider cannot lie to you.
+                      Verifies the EIP-1186 Merkle Patricia Trie proof chain against the block header&apos;s state root returned by your RPC (full consensus-verified Helios sync committee is planned).
                     </p>
                   </div>
                   <button

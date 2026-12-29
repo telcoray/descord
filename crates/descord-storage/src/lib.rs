@@ -69,6 +69,17 @@ pub struct StoredGroupMessage {
     pub outgoing: bool,
 }
 
+/// Encrypted outbound packet queued when a recipient peer is temporarily offline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingOutboundMessage {
+    pub id: Uuid,
+    pub peer_id: String,
+    pub endpoint: String,
+    pub sealed_envelope_json: String,
+    pub created_at: DateTime<Utc>,
+    pub attempts: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredPrivacySettings {
     pub tor_enabled: bool,
@@ -117,6 +128,8 @@ struct VaultState {
     web3_config: Web3PrivacyConfig,
     #[serde(default)]
     shielded_ledger: ShieldedPoolLedger,
+    #[serde(default)]
+    pending_outbound: Vec<PendingOutboundMessage>,
 }
 
 /// Handle to an unlocked, encrypted local vault file.
@@ -134,6 +147,7 @@ pub struct EncryptedStore {
     stealth_keys: StealthKeyBundle,
     web3_config: Web3PrivacyConfig,
     shielded_ledger: ShieldedPoolLedger,
+    pending_outbound: Vec<PendingOutboundMessage>,
 }
 
 impl EncryptedStore {
@@ -166,6 +180,7 @@ impl EncryptedStore {
             stealth_keys: StealthKeyBundle::generate(),
             web3_config: Web3PrivacyConfig::default(),
             shielded_ledger: ShieldedPoolLedger::default(),
+            pending_outbound: Vec::new(),
         };
         store.flush()?;
         Ok(store)
@@ -204,6 +219,7 @@ impl EncryptedStore {
                 .unwrap_or_else(StealthKeyBundle::generate),
             web3_config: state.web3_config,
             shielded_ledger: state.shielded_ledger,
+            pending_outbound: state.pending_outbound,
         })
     }
 
@@ -227,6 +243,7 @@ impl EncryptedStore {
             stealth_keys: Some(self.stealth_keys.clone()),
             web3_config: self.web3_config.clone(),
             shielded_ledger: self.shielded_ledger.clone(),
+            pending_outbound: self.pending_outbound.clone(),
         };
 
         let blob = seal_vault_with_key(&self.vault_key, &state)?;
@@ -422,6 +439,57 @@ impl EncryptedStore {
 
     pub fn shielded_ledger_mut(&mut self) -> &mut ShieldedPoolLedger {
         &mut self.shielded_ledger
+    }
+
+    // ── Offline Outbound Delivery Queue ──
+
+    pub fn enqueue_outbound(
+        &mut self,
+        peer_id: String,
+        endpoint: String,
+        sealed_envelope_json: String,
+    ) -> Result<PendingOutboundMessage> {
+        let item = PendingOutboundMessage {
+            id: Uuid::new_v4(),
+            peer_id,
+            endpoint,
+            sealed_envelope_json,
+            created_at: Utc::now(),
+            attempts: 1,
+        };
+        self.pending_outbound.push(item.clone());
+        self.flush()?;
+        Ok(item)
+    }
+
+    pub fn list_pending_outbound(&self) -> Vec<PendingOutboundMessage> {
+        self.pending_outbound.clone()
+    }
+
+    pub fn remove_pending_outbound(&mut self, id: Uuid) -> Result<()> {
+        let before = self.pending_outbound.len();
+        self.pending_outbound.retain(|m| m.id != id);
+        if self.pending_outbound.len() != before {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn bump_pending_outbound_attempt(&mut self, id: Uuid, max_attempts: u32) -> Result<()> {
+        let mut changed = false;
+        self.pending_outbound.retain_mut(|m| {
+            if m.id == id {
+                m.attempts += 1;
+                changed = true;
+                m.attempts <= max_attempts
+            } else {
+                true
+            }
+        });
+        if changed {
+            self.flush()?;
+        }
+        Ok(())
     }
 }
 
