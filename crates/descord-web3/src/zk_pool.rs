@@ -120,7 +120,7 @@ impl ShieldedMerkleTree {
             return self.zeros[self.depth];
         }
         let mut level = self.leaves.clone();
-        for d in 0..self.depth {
+        for &zero in self.zeros.iter().take(self.depth) {
             let mut next = Vec::with_capacity(level.len().div_ceil(2));
             let mut i = 0;
             while i < level.len() {
@@ -128,7 +128,7 @@ impl ShieldedMerkleTree {
                 let right = if i + 1 < level.len() {
                     level[i + 1]
                 } else {
-                    self.zeros[d]
+                    zero
                 };
                 next.push(hash_pair(&left, &right));
                 i += 2;
@@ -154,12 +154,12 @@ impl ShieldedMerkleTree {
         let mut idx = leaf_index;
         let mut level = self.leaves.clone();
 
-        for d in 0..self.depth {
+        for &zero in self.zeros.iter().take(self.depth) {
             let sibling_idx = idx ^ 1;
             let sibling = if sibling_idx < level.len() {
                 level[sibling_idx]
             } else {
-                self.zeros[d]
+                zero
             };
             siblings.push(format!("0x{}", hex::encode(sibling)));
 
@@ -170,7 +170,7 @@ impl ShieldedMerkleTree {
                 let right = if i + 1 < level.len() {
                     level[i + 1]
                 } else {
-                    self.zeros[d]
+                    zero
                 };
                 next.push(hash_pair(&left, &right));
                 i += 2;

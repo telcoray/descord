@@ -11,10 +11,8 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-authors = ["Descord Contributors"]
 
 [workspace.dependencies]
-anyhow = "1"
 argon2 = "0.5"
 base64 = "0.22"
 blake3 = "1"
