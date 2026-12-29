@@ -305,7 +305,7 @@ function DeliveryBadge({
     return (
       <span className="inline-flex items-center gap-1.5">
         <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-          Queued · retrying
+          Waiting · contact offline
         </span>
         <button
           type="button"
@@ -313,24 +313,15 @@ function DeliveryBadge({
           onClick={onRetry}
           className="text-[11px] font-semibold text-dc-text-link hover:underline disabled:opacity-40 cursor-pointer"
         >
-          Retry now
+          {retrying ? "Retrying..." : "Retry now"}
         </button>
       </span>
     );
   }
+  // No longer in the queue, so there is nothing to retry: it has to be written again.
   return (
-    <span className="inline-flex items-center gap-1.5">
-      <span className="rounded bg-red-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-red-200">
-        Delivery failed
-      </span>
-      <button
-        type="button"
-        disabled={retrying}
-        onClick={onRetry}
-        className="text-[11px] font-semibold text-dc-text-link hover:underline disabled:opacity-40 cursor-pointer"
-      >
-        {retrying ? "Retrying..." : "Retry"}
-      </button>
+    <span className="rounded bg-red-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-red-200">
+      Not delivered · send it again
     </span>
   );
 }

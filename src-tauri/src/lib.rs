@@ -293,18 +293,16 @@ async fn flush_pending_outbound(
                     }
                 }
             } else {
-                let attempts = store
-                    .bump_pending_outbound_attempt(item.id)
-                    .unwrap_or_default();
-                if attempts >= 3 {
-                    if let Some(msg_id) = item.message_id {
-                        if let Ok(Some(updated)) = store.update_message_status(
-                            &item.peer_id,
-                            msg_id,
-                            MessageDeliveryStatus::Failed,
-                        ) {
-                            let _ = app.emit("descord://message-status-updated", updated);
-                        }
+                // Still queued and retried on every pass, so never reported as failed:
+                // the user would resend it and the contact would get it twice.
+                let _ = store.bump_pending_outbound_attempt(item.id);
+                if let Some(msg_id) = item.message_id {
+                    if let Ok(Some(updated)) = store.update_message_status(
+                        &item.peer_id,
+                        msg_id,
+                        MessageDeliveryStatus::Queued,
+                    ) {
+                        let _ = app.emit("descord://message-status-updated", updated);
                     }
                 }
             }
