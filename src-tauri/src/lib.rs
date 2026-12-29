@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +7,6 @@ use descord_crypto::{
     e2ee::decrypt_message,
     group::GroupState,
     identity::{ContactTicket, PeerIdentity},
-    ratchet::RatchetSession,
     sealed::{seal_message, unseal_message, SealedEnvelope, SealedPayload},
 };
 use descord_net::{
@@ -91,25 +91,13 @@ async fn handle_incoming_packet(
                 let plaintext_opt = match unsealed.payload {
                     SealedPayload::PlainBytes(s) => Some(s),
                     SealedPayload::Ratchet(rm) => {
-                        let maybe_session =
-                            if let Some(sess) = store.get_ratchet_session(&sender_id).cloned() {
-                                Some(sess)
-                            } else if let Some(x3dh_init) = rm.x3dh_init.as_ref() {
-                                RatchetSession::respond(
-                                    store.identity(),
-                                    store.signed_prekey(),
-                                    x3dh_init,
-                                )
-                                .ok()
-                            } else {
+                        match store.ratchet_decrypt(&unsealed.sender, &rm) {
+                            Ok(pt) => Some(String::from_utf8_lossy(&pt).into_owned()),
+                            Err(err) => {
+                                warn!("Failed to decrypt ratchet message from {sender_id}: {err}");
                                 None
-                            };
-
-                        maybe_session.and_then(|mut sess| {
-                            let pt = sess.decrypt(&rm).ok()?;
-                            let _ = store.save_ratchet_session(sess);
-                            Some(String::from_utf8_lossy(&pt).into_owned())
-                        })
+                            }
+                        }
                     }
                 };
                 if let Some(content) = plaintext_opt {
@@ -254,13 +242,29 @@ fn spawn_background_delivery_and_chaff(
                 } else {
                     None
                 };
-                (store.list_pending_outbound(), cfg, target, chaff_secs)
+                let mut pending = store.list_pending_outbound();
+                for item in &mut pending {
+                    // The contact may have shared a newer address since this was queued.
+                    if let Some(ep) = store
+                        .get_contact(&item.peer_id)
+                        .and_then(|c| c.endpoint.clone())
+                    {
+                        item.endpoint = ep;
+                    }
+                }
+                (pending, cfg, target, chaff_secs)
             };
 
             let sender_opt = iroh_sender_arc.lock().await.clone();
 
             // 1. Retry queued offline messages
+            let mut unreachable = HashSet::new();
             for item in pending {
+                // One failed attempt per peer and pass, so an offline contact with many
+                // queued messages does not hold up deliveries to everyone else.
+                if unreachable.contains(&item.peer_id) {
+                    continue;
+                }
                 let Ok(env) = serde_json::from_str::<SealedEnvelope>(&item.sealed_envelope_json)
                 else {
                     let mut guard = store_arc.lock().await;
@@ -282,8 +286,11 @@ fn spawn_background_delivery_and_chaff(
                     if send_res.is_ok() {
                         let _ = store.remove_pending_outbound(item.id);
                     } else {
-                        let _ = store.bump_pending_outbound_attempt(item.id, 48);
+                        let _ = store.bump_pending_outbound_attempt(item.id);
                     }
+                }
+                if send_res.is_err() {
+                    unreachable.insert(item.peer_id);
                 }
             }
 
@@ -472,26 +479,12 @@ async fn send_p2p_message(
             .clone()
             .ok_or("Contact has no P2P endpoint")?;
 
-        let payload = if let Some(mut sess) = store.get_ratchet_session(&peer_id).cloned() {
-            let rm = sess
-                .encrypt(trimmed.as_bytes())
-                .map_err(|e| e.to_string())?;
-            store
-                .save_ratchet_session(sess)
-                .map_err(|e| e.to_string())?;
-            SealedPayload::Ratchet(rm)
-        } else if let Some(bundle) = contact.prekey_bundle.as_ref() {
-            let mut sess = RatchetSession::initiate(store.identity(), bundle)
-                .map_err(|e| e.to_string())?;
-            let rm = sess
-                .encrypt(trimmed.as_bytes())
-                .map_err(|e| e.to_string())?;
-            store
-                .save_ratchet_session(sess)
-                .map_err(|e| e.to_string())?;
-            SealedPayload::Ratchet(rm)
-        } else {
-            SealedPayload::PlainBytes(trimmed.to_string())
+        let payload = match store
+            .ratchet_encrypt(&peer_id, trimmed.as_bytes())
+            .map_err(|e| e.to_string())?
+        {
+            Some(rm) => SealedPayload::Ratchet(rm),
+            None => SealedPayload::PlainBytes(trimmed.to_string()),
         };
 
         let sealed = seal_message(store.identity(), &contact.identity, payload)
@@ -512,9 +505,10 @@ async fn send_p2p_message(
     let store = guard.as_mut().ok_or("Vault is locked")?;
     if let Err(err) = send_res {
         warn!("Peer {peer_id} unreachable ({err}); queuing encrypted message for automatic retry");
-        if let Ok(env_json) = serde_json::to_string(&sealed_env) {
-            let _ = store.enqueue_outbound(peer_id.clone(), endpoint, env_json);
-        }
+        let env_json = serde_json::to_string(&sealed_env).map_err(|e| e.to_string())?;
+        store
+            .enqueue_outbound(peer_id.clone(), endpoint, env_json)
+            .map_err(|e| e.to_string())?;
     }
     store
         .append_message(&peer_id, self_peer_id, trimmed.to_string(), true)

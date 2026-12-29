@@ -23,7 +23,8 @@ use crate::{
     CryptoError, Result,
 };
 
-const MAX_SKIP: u32 = 64;
+/// Large enough for a long run of messages queued while the peer was offline.
+const MAX_SKIP: u32 = 1000;
 
 /// Published prekey bundle enabling asynchronous X3DH session initiation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,7 +108,7 @@ pub struct RatchetMessage {
     pub nonce: String,
     /// Padded ChaCha20-Poly1305 ciphertext (base64).
     pub ciphertext: String,
-    /// Optional X3DH init header attached to the very first message of a session.
+    /// X3DH init header, attached to every message until the peer has answered.
     pub x3dh_init: Option<X3dhInitHeader>,
 }
 
@@ -126,7 +127,11 @@ pub struct RatchetSession {
     prev_send_chain_len: u32,
     /// Skipped message keys keyed by `"{dh_pub_b64}:{msg_num}"`.
     skipped_keys: HashMap<String, [u8; 32]>,
+    /// Handshake to resend until a message from the peer proves it has the session.
     pending_x3dh: Option<X3dhInitHeader>,
+    /// Initiator's ephemeral public key, shared by both sides. `None` in older vaults.
+    #[serde(default)]
+    pub(crate) session_id: Option<String>,
 }
 
 fn kdf_rk(root_key: &[u8; 32], dh_out: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -229,6 +234,7 @@ impl RatchetSession {
         let ratchet_pub = X25519PublicKey::from(&ratchet_secret);
         let dh_out = ratchet_secret.diffie_hellman(&bob_spk).to_bytes();
         let (root_key, send_ck) = kdf_rk(&initial_rk, &dh_out);
+        let ephemeral_pub = B64.encode(eph_pub.as_bytes());
 
         Ok(Self {
             peer_id: bob_bundle.identity.peer_id.clone(),
@@ -244,8 +250,9 @@ impl RatchetSession {
             skipped_keys: HashMap::new(),
             pending_x3dh: Some(X3dhInitHeader {
                 initiator_identity: alice.public_identity(),
-                ephemeral_pub: B64.encode(eph_pub.as_bytes()),
+                ephemeral_pub: ephemeral_pub.clone(),
             }),
+            session_id: Some(ephemeral_pub),
         })
     }
 
@@ -255,6 +262,7 @@ impl RatchetSession {
         bob_spk: &SignedPrekeyPair,
         init: &X3dhInitHeader,
     ) -> Result<Self> {
+        init.initiator_identity.validate_peer_id()?;
         let alice_ik = init.initiator_identity.dh_public_key_bytes()?;
         let eph_bytes = B64
             .decode(&init.ephemeral_pub)
@@ -283,7 +291,19 @@ impl RatchetSession {
             prev_send_chain_len: 0,
             skipped_keys: HashMap::new(),
             pending_x3dh: None,
+            session_id: Some(init.ephemeral_pub.clone()),
         })
+    }
+
+    /// True for a session we opened whose handshake is no longer being sent although
+    /// the peer never answered. Older versions sent it only once, so it may be lost.
+    pub(crate) fn is_orphaned(&self) -> bool {
+        self.recv_chain_key.is_none() && self.pending_x3dh.is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_handshake(&mut self) {
+        self.pending_x3dh = None;
     }
 
     /// Encrypt a plaintext message, advancing the sending symmetric ratchet.
@@ -308,12 +328,21 @@ impl RatchetSession {
             header,
             nonce,
             ciphertext,
-            x3dh_init: self.pending_x3dh.take(),
+            x3dh_init: self.pending_x3dh.clone(),
         })
     }
 
     /// Decrypt an incoming ratcheted message, performing DH ratchet & skipped-key handling as needed.
+    /// The session is left unchanged if decryption fails.
     pub fn decrypt(&mut self, msg: &RatchetMessage) -> Result<Vec<u8>> {
+        let mut next = self.clone();
+        let plaintext = next.decrypt_in_place(msg)?;
+        next.pending_x3dh = None;
+        *self = next;
+        Ok(plaintext)
+    }
+
+    fn decrypt_in_place(&mut self, msg: &RatchetMessage) -> Result<Vec<u8>> {
         let aad = header_aad(&msg.header);
         let skip_key = format!("{}:{}", msg.header.dh_pub, msg.header.msg_num);
         if let Some(mk) = self.skipped_keys.remove(&skip_key) {

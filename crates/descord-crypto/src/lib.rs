@@ -11,6 +11,7 @@ pub mod group;
 pub mod identity;
 pub mod ratchet;
 pub mod sealed;
+pub mod session;
 pub mod vault;
 
 use thiserror::Error;

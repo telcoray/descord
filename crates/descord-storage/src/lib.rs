@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use descord_crypto::{
     group::GroupState,
     identity::{IdentitySecretBundle, LocalIdentity, PeerIdentity},
-    ratchet::{PrekeyBundle, RatchetSession, SignedPrekeyPair},
+    ratchet::{PrekeyBundle, RatchetMessage, RatchetSession, SignedPrekeyPair},
+    session::PeerSessions,
     vault::{open_vault_with_key, seal_vault_with_key, EncryptedVaultBlob, VaultKey},
     CryptoError,
 };
@@ -114,8 +115,11 @@ struct VaultState {
     signed_prekey: Option<SignedPrekeyPair>,
     contacts: HashMap<String, StoredContact>,
     messages: HashMap<String, Vec<StoredMessage>>,
+    /// Single-session format of older vaults; read once and migrated to `peer_sessions`.
+    #[serde(default, rename = "ratchet_sessions", skip_serializing)]
+    legacy_sessions: HashMap<String, RatchetSession>,
     #[serde(default)]
-    ratchet_sessions: HashMap<String, RatchetSession>,
+    peer_sessions: HashMap<String, PeerSessions>,
     #[serde(default)]
     groups: HashMap<String, GroupState>,
     #[serde(default)]
@@ -140,7 +144,7 @@ pub struct EncryptedStore {
     signed_prekey: SignedPrekeyPair,
     contacts: HashMap<String, StoredContact>,
     messages: HashMap<String, Vec<StoredMessage>>,
-    ratchet_sessions: HashMap<String, RatchetSession>,
+    peer_sessions: HashMap<String, PeerSessions>,
     groups: HashMap<String, GroupState>,
     group_messages: HashMap<String, Vec<StoredGroupMessage>>,
     privacy_settings: StoredPrivacySettings,
@@ -173,7 +177,7 @@ impl EncryptedStore {
             signed_prekey,
             contacts: HashMap::new(),
             messages: HashMap::new(),
-            ratchet_sessions: HashMap::new(),
+            peer_sessions: HashMap::new(),
             groups: HashMap::new(),
             group_messages: HashMap::new(),
             privacy_settings: StoredPrivacySettings::default(),
@@ -199,18 +203,25 @@ impl EncryptedStore {
         let vault_key = VaultKey::derive_from_blob(&passphrase, &blob)?;
         let state: VaultState = open_vault_with_key(&vault_key, &blob)?;
         let identity = LocalIdentity::from_bundle(state.identity);
+        let new_prekey = state.signed_prekey.is_none();
         let signed_prekey = state
             .signed_prekey
             .unwrap_or_else(|| SignedPrekeyPair::generate(&identity));
+        let mut peer_sessions = state.peer_sessions;
+        for (peer_id, session) in state.legacy_sessions {
+            peer_sessions
+                .entry(peer_id)
+                .or_insert_with(|| session.into());
+        }
 
-        Ok(Self {
+        let store = Self {
             path,
             vault_key,
             identity,
             signed_prekey,
             contacts: state.contacts,
             messages: state.messages,
-            ratchet_sessions: state.ratchet_sessions,
+            peer_sessions,
             groups: state.groups,
             group_messages: state.group_messages,
             privacy_settings: state.privacy_settings,
@@ -220,7 +231,13 @@ impl EncryptedStore {
             web3_config: state.web3_config,
             shielded_ledger: state.shielded_ledger,
             pending_outbound: state.pending_outbound,
-        })
+        };
+        if new_prekey {
+            // Persist before it can be shared in a ticket: losing it would make
+            // messages from contacts who use that ticket undecryptable.
+            store.flush()?;
+        }
+        Ok(store)
     }
 
     /// Encrypt and atomically write the vault state to disk.
@@ -236,7 +253,8 @@ impl EncryptedStore {
             signed_prekey: Some(self.signed_prekey.clone()),
             contacts: self.contacts.clone(),
             messages: self.messages.clone(),
-            ratchet_sessions: self.ratchet_sessions.clone(),
+            legacy_sessions: HashMap::new(),
+            peer_sessions: self.peer_sessions.clone(),
             groups: self.groups.clone(),
             group_messages: self.group_messages.clone(),
             privacy_settings: self.privacy_settings.clone(),
@@ -341,13 +359,42 @@ impl EncryptedStore {
 
     // ── Phase 2: Double Ratchet sessions, Encrypted Groups & Privacy Settings ──
 
-    pub fn get_ratchet_session(&self, peer_id: &str) -> Option<&RatchetSession> {
-        self.ratchet_sessions.get(peer_id)
+    /// Encrypt for a contact and persist the advanced session.
+    ///
+    /// Returns `None` when there is no session and the contact has no prekey bundle.
+    pub fn ratchet_encrypt(
+        &mut self,
+        peer_id: &str,
+        plaintext: &[u8],
+    ) -> Result<Option<RatchetMessage>> {
+        let bundle = self
+            .contacts
+            .get(peer_id)
+            .and_then(|c| c.prekey_bundle.as_ref());
+        let mut sessions = self.peer_sessions.get(peer_id).cloned().unwrap_or_default();
+        let Some(msg) = sessions.encrypt(&self.identity, bundle, plaintext)? else {
+            return Ok(None);
+        };
+        self.peer_sessions.insert(peer_id.to_string(), sessions);
+        self.flush()?;
+        Ok(Some(msg))
     }
 
-    pub fn save_ratchet_session(&mut self, session: RatchetSession) -> Result<()> {
-        self.ratchet_sessions.insert(session.peer_id.clone(), session);
-        self.flush()
+    /// Decrypt a message from an authenticated `sender` and persist the advanced session.
+    pub fn ratchet_decrypt(
+        &mut self,
+        sender: &PeerIdentity,
+        msg: &RatchetMessage,
+    ) -> Result<Vec<u8>> {
+        let mut sessions = self
+            .peer_sessions
+            .get(&sender.peer_id)
+            .cloned()
+            .unwrap_or_default();
+        let plaintext = sessions.decrypt(&self.identity, &self.signed_prekey, sender, msg)?;
+        self.peer_sessions.insert(sender.peer_id.clone(), sessions);
+        self.flush()?;
+        Ok(plaintext)
     }
 
     pub fn upsert_group(&mut self, group: GroupState) -> Result<()> {
@@ -475,18 +522,10 @@ impl EncryptedStore {
         Ok(())
     }
 
-    pub fn bump_pending_outbound_attempt(&mut self, id: Uuid, max_attempts: u32) -> Result<()> {
-        let mut changed = false;
-        self.pending_outbound.retain_mut(|m| {
-            if m.id == id {
-                m.attempts += 1;
-                changed = true;
-                m.attempts <= max_attempts
-            } else {
-                true
-            }
-        });
-        if changed {
+    /// Record a failed delivery. The message stays queued until it is delivered.
+    pub fn bump_pending_outbound_attempt(&mut self, id: Uuid) -> Result<()> {
+        if let Some(item) = self.pending_outbound.iter_mut().find(|m| m.id == id) {
+            item.attempts = item.attempts.saturating_add(1);
             self.flush()?;
         }
         Ok(())
@@ -542,6 +581,92 @@ mod tests {
 
         // Wrong passphrase must fail
         assert!(EncryptedStore::open(&vault_path, "wrong").is_err());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn new_store(dir: &Path, name: &str) -> EncryptedStore {
+        EncryptedStore::create(dir.join(name), "pw", Some(name.into())).expect("create")
+    }
+
+    fn add_contact(store: &mut EncryptedStore, other: &EncryptedStore) {
+        store
+            .upsert_contact(
+                other.public_identity(),
+                Some("127.0.0.1:9001".into()),
+                Some(other.signed_prekey_bundle()),
+            )
+            .expect("add contact");
+    }
+
+    fn assert_delivers(from: &mut EncryptedStore, to: &mut EncryptedStore, text: &str) {
+        let msg = from
+            .ratchet_encrypt(&to.public_identity().peer_id, text.as_bytes())
+            .unwrap()
+            .unwrap();
+        let plaintext = to.ratchet_decrypt(&from.public_identity(), &msg).unwrap();
+        assert_eq!(plaintext, text.as_bytes());
+    }
+
+    #[test]
+    fn crossed_sessions_and_queue_survive_reopen() {
+        let dir = std::env::temp_dir().join(format!("descord_test_{}", Uuid::new_v4()));
+        let mut alice = new_store(&dir, "alice");
+        let mut bob = new_store(&dir, "bob");
+        add_contact(&mut alice, &bob);
+        add_contact(&mut bob, &alice);
+        let (alice_id, bob_id) = (alice.public_identity(), bob.public_identity());
+
+        let a1 = alice.ratchet_encrypt(&bob_id.peer_id, b"a1").unwrap().unwrap();
+        let b1 = bob.ratchet_encrypt(&alice_id.peer_id, b"b1").unwrap().unwrap();
+        let queued = alice
+            .enqueue_outbound(bob_id.peer_id.clone(), "127.0.0.1:9001".into(), "{}".into())
+            .unwrap();
+        for _ in 0..100 {
+            alice.bump_pending_outbound_attempt(queued.id).unwrap();
+        }
+        drop(alice);
+
+        let mut alice = EncryptedStore::open(dir.join("alice"), "pw").unwrap();
+        assert_eq!(alice.list_pending_outbound()[0].attempts, 101);
+        assert_eq!(alice.ratchet_decrypt(&bob_id, &b1).unwrap(), b"b1");
+        assert_eq!(bob.ratchet_decrypt(&alice_id, &a1).unwrap(), b"a1");
+        assert_delivers(&mut alice, &mut bob, "a2");
+        assert_delivers(&mut bob, &mut alice, "b2");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn older_vaults_keep_their_ratchet_session() {
+        let dir = std::env::temp_dir().join(format!("descord_test_{}", Uuid::new_v4()));
+        let mut alice = new_store(&dir, "alice");
+        let mut bob = new_store(&dir, "bob");
+        add_contact(&mut alice, &bob);
+        add_contact(&mut bob, &alice);
+        assert_delivers(&mut alice, &mut bob, "a1");
+        assert_delivers(&mut bob, &mut alice, "b1");
+
+        // Rewrite Alice's vault in the previous single-session format.
+        let bob_id = bob.public_identity().peer_id;
+        let path = dir.join("alice");
+        let blob: EncryptedVaultBlob =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let mut state: serde_json::Value = open_vault_with_key(&alice.vault_key, &blob).unwrap();
+        let root = state.as_object_mut().unwrap();
+        let mut sessions = root.remove("peer_sessions").unwrap();
+        let mut session = sessions[&bob_id]["sessions"][0].take();
+        session.as_object_mut().unwrap().remove("session_id").unwrap();
+        root.insert(
+            "ratchet_sessions".into(),
+            serde_json::json!({ bob_id: session }),
+        );
+        let blob = seal_vault_with_key(&alice.vault_key, &state).unwrap();
+        fs::write(&path, serde_json::to_string(&blob).unwrap()).unwrap();
+
+        let mut alice = EncryptedStore::open(&path, "pw").unwrap();
+        assert_delivers(&mut bob, &mut alice, "b2");
+        assert_delivers(&mut alice, &mut bob, "a2");
 
         let _ = fs::remove_dir_all(dir);
     }
