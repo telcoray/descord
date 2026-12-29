@@ -8,7 +8,10 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use descord_crypto::sealed::SealedEnvelope;
-use iroh::{endpoint::presets, Endpoint, EndpointAddr, EndpointId, SecretKey};
+use iroh::{
+    endpoint::{presets, StoppedError, VarInt},
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -23,6 +26,33 @@ pub const IROH_ENDPOINT_PREFIX: &str = "iroh://";
 
 /// Maximum time `IrohNode::bind` waits for initial home-relay discovery before continuing.
 const ONLINE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a sender waits for the peer to acknowledge a packet before reporting failure.
+const DELIVERY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Interpret the outcome of waiting for a finished stream to be acknowledged.
+///
+/// Only a full acknowledgement counts as delivered. Anything else is an error, so the
+/// caller keeps the message queued; if it did arrive, the ratchet rejects the duplicate.
+fn confirm_delivery(
+    outcome: std::result::Result<
+        std::result::Result<Option<VarInt>, StoppedError>,
+        tokio::time::error::Elapsed,
+    >,
+) -> Result<()> {
+    match outcome {
+        Ok(Ok(None)) => Ok(()),
+        Ok(Ok(Some(code))) => Err(NetError::IrohError(format!(
+            "peer refused the packet (code {code})"
+        ))),
+        Ok(Err(e)) => Err(NetError::IrohError(format!(
+            "connection lost before delivery was confirmed: {e}"
+        ))),
+        Err(_) => Err(NetError::IrohError(
+            "peer did not confirm delivery in time".into(),
+        )),
+    }
+}
 
 /// Encode an Iroh `EndpointAddr` into a portable `iroh://...` URI string.
 pub fn encode_endpoint_addr(addr: &EndpointAddr) -> Result<String> {
@@ -116,9 +146,8 @@ impl IrohSender {
         send.finish()
             .map_err(|e| NetError::IrohError(format!("finish stream failed: {e}")))?;
 
-        // Wait briefly for the remote peer to acknowledge/drain the stream before dropping `conn`.
-        let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
-        Ok(())
+        // Dropping `conn` closes it, so wait until the peer has received everything.
+        confirm_delivery(tokio::time::timeout(DELIVERY_ACK_TIMEOUT, send.stopped()).await)
     }
 
     /// Send a Sealed Sender envelope to `endpoint`.
@@ -450,5 +479,14 @@ mod tests {
             }
             _ => panic!("expected GroupMessage"),
         }
+    }
+
+    #[tokio::test]
+    async fn only_acknowledged_packets_count_as_delivered() {
+        assert!(confirm_delivery(Ok(Ok(None))).is_ok());
+        assert!(confirm_delivery(Ok(Ok(Some(VarInt::from_u32(1))))).is_err());
+        assert!(confirm_delivery(Ok(Err(StoppedError::ZeroRttRejected))).is_err());
+        let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending()).await;
+        assert!(confirm_delivery(elapsed).is_err());
     }
 }

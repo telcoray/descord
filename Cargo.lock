@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "descord-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "descord-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "descord-crypto",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "descord-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "descord-crypto",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "descord-web3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "descord-net",
  "hex",
