@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "descord-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Tauri v2 desktop host for Descord"
+
+[lib]
+name = "descord_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+descord-crypto = { path = "../crates/descord-crypto" }
+descord-net = { path = "../crates/descord-net" }
+descord-storage = { path = "../crates/descord-storage" }
+descord-web3 = { path = "../crates/descord-web3" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"

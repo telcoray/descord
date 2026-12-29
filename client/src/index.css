@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+@theme {
+  --color-dc-bg-darkest: #0f1219;
+  --color-dc-bg-dark: #151922;
+  --color-dc-bg-sidebar: #1b202c;
+  --color-dc-bg-primary: #212736;
+  --color-dc-bg-secondary: #1b202c;
+  --color-dc-bg-tertiary: #171c27;
+  --color-dc-bg-input: #121620;
+  --color-dc-bg-hover: rgba(148, 163, 184, 0.16);
+  --color-dc-bg-active: rgba(99, 102, 241, 0.28);
+  --color-dc-bg-float: #0f1219;
+
+  --color-dc-brand: #6366f1;
+  --color-dc-brand-hover: #4f46e5;
+  --color-dc-green: #16a34a;
+  --color-dc-green-hover: #15803d;
+  --color-dc-red: #f87171;
+  --color-dc-yellow: #fbbf24;
+
+  /* High-contrast text tokens (WCAG AA/AAA on dark slate surfaces) */
+  --color-dc-text-white: #ffffff;
+  --color-dc-text-normal: #e2e8f0;
+  --color-dc-text-muted: #cbd5e1;
+  --color-dc-text-faint: #c5d0dc;
+  --color-dc-text-link: #38bdf8;
+
+  --color-dc-border-subtle: rgba(203, 213, 225, 0.12);
+  --color-dc-border-strong: rgba(203, 213, 225, 0.22);
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background-color: var(--color-dc-bg-dark);
+    color: var(--color-dc-text-normal);
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.55);
+}

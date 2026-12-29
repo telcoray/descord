@@ -1,0 +1,15 @@
+[package]
+name = "descord-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted local-first storage for Descord identities, contacts, and messages"
+
+[dependencies]
+chrono.workspace = true
+descord-crypto = { path = "../descord-crypto" }
+descord-web3 = { path = "../descord-web3" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

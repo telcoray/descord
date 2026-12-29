@@ -1,0 +1,18 @@
+[package]
+name = "descord-web3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Private Web3 module for Descord (ERC-5564 stealth addresses, Tor JSON-RPC, gas paymasters)"
+
+[dependencies]
+descord-net = { path = "../descord-net" }
+hex.workspace = true
+k256.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tiny-keccak.workspace = true
+tokio.workspace = true
+zeroize.workspace = true

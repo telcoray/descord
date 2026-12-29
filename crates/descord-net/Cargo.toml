@@ -1,0 +1,17 @@
+[package]
+name = "descord-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Peer-to-peer transport layer for Descord with Tor SOCKS5 routing, jitter, and cover traffic"
+
+[dependencies]
+base64.workspace = true
+descord-crypto = { path = "../descord-crypto" }
+iroh.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
