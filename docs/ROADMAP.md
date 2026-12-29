@@ -95,6 +95,23 @@ This document outlines the phased development plan to evolve **Descord** from a 
 
 ---
 
+## Phase 6 — Usability, Accessibility & Human-Friendly Privacy UX (In Progress)
+
+**Goal:** Make Descord intuitive and approachable for everyday users without sacrificing cryptographic rigor or power-user controls.
+
+- [x] **Progressive Disclosure (Simple View + Technical Details)**:
+  - Raw cryptographic payloads (`JSON` tickets, `nullifier`, `commitment`, `raw RLP`, `Merkle root`, `nonce`, `gas limit`) are now tucked inside expandable technical drawers by default.
+- [x] **Compact Invite Codes & Guided Onboarding**:
+  - Replaced raw multi-line JSON ticket sharing with single-line `descord1:...` invite codes (`client/src/lib/format.ts`, backwards-compatible with raw JSON) plus a 3-step first-run onboarding guide in `FriendsPage`.
+- [x] **3-Tab Wallet & Human-Readable Units**:
+  - Split `WalletDeFiPage` into **Send & Receive**, **Private Swap**, and **Advanced & Verification** tabs with exact `BigInt` `ETH`/`USDC` decimal formatting and 1-click fee presets (*Slow / Standard / Fast*).
+- [x] **1-Click Privacy & Tor Presets + Status Indicators**:
+  - Added 3 ready-made privacy profiles (*Fast P2P*, *Balanced Privacy*, *Maximum Privacy / Tor*) in `PrivacySettingsPage` with collapsible advanced controls.
+- [ ] **Contextual In-Chat Payments & Readable System Cards**:
+  - Add a quick "Send Private Payment" action directly inside `ChatPage` and render incoming ERC-5564 payment notices as clean, human-readable cards.
+
+---
+
 ## Ongoing — Security & Quality
 
 - [x] Unit & integration tests across all Rust crates (`descord-crypto`, `descord-net`, `descord-storage`, `descord-web3`).

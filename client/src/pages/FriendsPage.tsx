@@ -4,6 +4,7 @@ import {
   type ContactTicket,
   type StoredContact,
 } from "../lib/tauri";
+import { decodeInviteCode, encodeInviteCode } from "../lib/format";
 
 interface FriendsPageProps {
   contacts: StoredContact[];
@@ -16,7 +17,9 @@ export function FriendsPage({
   onContactsChanged,
   onOpenChat,
 }: FriendsPageProps) {
-  const [myTicketJson, setMyTicketJson] = useState("");
+  const [ticket, setTicket] = useState<ContactTicket | null>(null);
+  const [inviteCode, setInviteCode] = useState("");
+  const [showRawJson, setShowRawJson] = useState(false);
   const [copied, setCopied] = useState(false);
   const [importInput, setImportInput] = useState("");
   const [status, setStatus] = useState<string | null>(null);
@@ -25,8 +28,9 @@ export function FriendsPage({
 
   const loadTicket = async () => {
     try {
-      const ticket = await rustCore.exportContactTicket();
-      setMyTicketJson(JSON.stringify(ticket, null, 2));
+      const exported = await rustCore.exportContactTicket();
+      setTicket(exported);
+      setInviteCode(encodeInviteCode(exported));
     } catch (err) {
       setError(String(err));
     }
@@ -36,9 +40,9 @@ export function FriendsPage({
     loadTicket();
   }, []);
 
-  const handleCopyTicket = async () => {
-    if (!myTicketJson) return;
-    await navigator.clipboard.writeText(myTicketJson);
+  const handleCopyInvite = async () => {
+    if (!inviteCode) return;
+    await navigator.clipboard.writeText(inviteCode);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -52,15 +56,17 @@ export function FriendsPage({
 
     setBusy(true);
     try {
-      const parsed = JSON.parse(raw) as ContactTicket;
+      const parsed = decodeInviteCode(raw);
       const added = await rustCore.importContactTicket(parsed);
       await onContactsChanged();
       setImportInput("");
       setStatus(
-        `Verified and added ${added.identity.display_name || added.identity.peer_id.slice(0, 12)}.`
+        `Added ${added.identity.display_name || added.identity.peer_id.slice(0, 12)}. You can now start an encrypted chat.`
       );
     } catch (err) {
-      setError(`Import failed: ${String(err)}`);
+      setError(
+        `Could not verify invite code. Make sure you pasted the full descord1:... code or ticket JSON. (${String(err)})`
+      );
     } finally {
       setBusy(false);
     }
@@ -70,15 +76,44 @@ export function FriendsPage({
     <div className="flex h-full flex-col">
       <div className="flex h-12 flex-shrink-0 items-center justify-between border-b border-dc-border-subtle px-5">
         <span className="text-base font-semibold text-white">
-          P2P Contacts &amp; Signed Tickets
+          Contacts &amp; Invite Codes
         </span>
         <span className="rounded bg-dc-bg-darkest px-2.5 py-1 text-xs font-medium text-dc-text-muted">
-          Out-of-Band Ed25519 Verification
+          No Central Server · Direct P2P
         </span>
       </div>
 
       <div className="flex-1 overflow-y-auto p-6">
         <div className="mx-auto max-w-4xl space-y-6">
+          {/* Guided 3-step onboarding when the user has no contacts yet */}
+          {contacts.length === 0 && (
+            <section className="rounded-xl border border-dc-brand/40 bg-dc-brand/15 p-5">
+              <h2 className="text-sm font-bold text-white">
+                Getting Started in 3 Steps
+              </h2>
+              <div className="mt-3 grid gap-3 sm:grid-cols-3 text-xs text-dc-text-normal">
+                <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
+                  <div className="font-bold text-white">1. Copy your invite code</div>
+                  <p className="mt-1 text-dc-text-muted">
+                    Send your single-line <code className="text-white">descord1:</code> code to a friend over any channel.
+                  </p>
+                </div>
+                <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
+                  <div className="font-bold text-white">2. Paste theirs below</div>
+                  <p className="mt-1 text-dc-text-muted">
+                    Descord verifies their cryptographic signature automatically before saving.
+                  </p>
+                </div>
+                <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
+                  <div className="font-bold text-white">3. Chat or create a group</div>
+                  <p className="mt-1 text-dc-text-muted">
+                    Messages travel directly over encrypted Iroh QUIC with zero central servers.
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
+
           {error && (
             <div className="rounded-lg border border-dc-red/40 bg-red-950/60 px-4 py-3 text-xs text-red-100">
               {error}
@@ -90,15 +125,15 @@ export function FriendsPage({
             </div>
           )}
 
-          {/* Export My Ticket */}
+          {/* Share My Invite Code */}
           <section className="rounded-xl border border-dc-border-subtle bg-dc-bg-sidebar p-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-bold uppercase tracking-wide text-white">
-                  Your Signed Contact Ticket
+                <h2 className="text-sm font-bold text-white">
+                  Your Invite Code
                 </h2>
                 <p className="text-xs text-dc-text-muted mt-0.5">
-                  Share this JSON out-of-band. It includes your Ed25519/X25519 public keys and live Iroh P2P endpoint.
+                  Share this code with someone you trust so they can message you directly.
                 </p>
               </div>
               <div className="flex gap-2">
@@ -107,58 +142,74 @@ export function FriendsPage({
                   onClick={loadTicket}
                   className="rounded-lg bg-dc-bg-darkest px-3 py-1.5 text-xs font-semibold text-dc-text-normal hover:bg-dc-bg-hover cursor-pointer"
                 >
-                  Refresh Endpoint
+                  Refresh
                 </button>
                 <button
                   type="button"
-                  onClick={handleCopyTicket}
-                  className="rounded-lg bg-dc-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-dc-brand-hover cursor-pointer"
+                  onClick={handleCopyInvite}
+                  className="rounded-lg bg-dc-brand px-4 py-1.5 text-xs font-semibold text-white hover:bg-dc-brand-hover cursor-pointer"
                 >
-                  {copied ? "Copied!" : "Copy Ticket"}
+                  {copied ? "Copied!" : "Copy Invite Code"}
                 </button>
               </div>
             </div>
-            <pre className="max-h-40 overflow-auto rounded-lg bg-dc-bg-darkest p-3 font-mono text-xs text-dc-text-normal">
-              {myTicketJson || "Loading ticket..."}
-            </pre>
+
+            <div className="rounded-lg bg-dc-bg-darkest px-3.5 py-2.5 font-mono text-xs text-dc-text-normal break-all select-all">
+              {inviteCode ? `${inviteCode.slice(0, 96)}...` : "Generating invite code..."}
+            </div>
+
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowRawJson((v) => !v)}
+                className="text-xs font-medium text-dc-text-link hover:underline cursor-pointer"
+              >
+                {showRawJson ? "Hide technical details (JSON)" : "Show technical details (JSON)"}
+              </button>
+              {showRawJson && ticket && (
+                <pre className="mt-2 max-h-44 overflow-auto rounded-lg bg-dc-bg-darkest p-3 font-mono text-xs text-dc-text-muted">
+                  {JSON.stringify(ticket, null, 2)}
+                </pre>
+              )}
+            </div>
           </section>
 
-          {/* Import Peer Ticket */}
+          {/* Add a Friend */}
           <section className="rounded-xl border border-dc-border-subtle bg-dc-bg-sidebar p-5 space-y-3">
             <div>
-              <h2 className="text-sm font-bold uppercase tracking-wide text-white">
-                Add Contact via Ticket
+              <h2 className="text-sm font-bold text-white">
+                Add a Contact
               </h2>
               <p className="text-xs text-dc-text-muted mt-0.5">
-                Paste a peer&apos;s Contact Ticket JSON. Descord verifies its Ed25519 signature before saving to your encrypted vault.
+                Paste a friend&apos;s <code className="text-white">descord1:...</code> invite code (raw JSON tickets also work).
               </p>
             </div>
-            <form onSubmit={handleImport} className="space-y-3">
-              <textarea
-                rows={4}
+            <form onSubmit={handleImport} className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
                 value={importInput}
                 onChange={(e) => setImportInput(e.target.value)}
-                placeholder='{"identity": {...}, "endpoint": "iroh://...", "signature": "..."}'
-                className="w-full rounded-lg border border-dc-border-subtle bg-dc-bg-input p-3 font-mono text-xs text-white placeholder:text-dc-text-faint outline-none focus:border-dc-brand"
+                placeholder="Paste descord1:... invite code here"
+                className="flex-1 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-dc-text-faint outline-none focus:border-dc-brand"
               />
               <button
                 type="submit"
                 disabled={!importInput.trim() || busy}
-                className="rounded-lg bg-dc-green px-4 py-2 text-xs font-semibold text-white hover:bg-dc-green-hover disabled:opacity-40 cursor-pointer"
+                className="rounded-lg bg-dc-green px-4 py-2.5 text-xs font-semibold text-white hover:bg-dc-green-hover disabled:opacity-40 cursor-pointer whitespace-nowrap"
               >
-                {busy ? "Verifying..." : "Verify & Add Contact"}
+                {busy ? "Verifying..." : "Add Contact"}
               </button>
             </form>
           </section>
 
           {/* Contacts List */}
           <section className="rounded-xl border border-dc-border-subtle bg-dc-bg-sidebar p-5 space-y-3">
-            <h2 className="text-sm font-bold uppercase tracking-wide text-white">
-              Verified Contacts ({contacts.length})
+            <h2 className="text-sm font-bold text-white">
+              Your Contacts ({contacts.length})
             </h2>
             {contacts.length === 0 ? (
               <p className="text-xs text-dc-text-muted">
-                No contacts yet. Import a peer&apos;s ticket above to start chatting over Iroh QUIC.
+                No contacts yet. Once you add someone above, they will appear here and in your sidebar.
               </p>
             ) : (
               <div className="space-y-2">
@@ -174,11 +225,10 @@ export function FriendsPage({
                         <div className="text-sm font-semibold text-white">
                           {name}
                         </div>
-                        <div className="truncate font-mono text-xs text-dc-text-muted">
-                          {c.identity.peer_id}
-                          {c.endpoint
-                            ? ` · ${c.endpoint.startsWith("iroh://") ? "Iroh P2P" : c.endpoint}`
-                            : ""}
+                        <div className="truncate text-xs text-dc-text-muted">
+                          {c.endpoint?.startsWith("iroh://")
+                            ? "Direct Internet P2P (Iroh)"
+                            : c.endpoint || "Verified local contact"}
                         </div>
                       </div>
                       <button
@@ -186,7 +236,7 @@ export function FriendsPage({
                         onClick={() => onOpenChat(c.identity.peer_id)}
                         className="ml-3 rounded-lg bg-dc-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-dc-brand-hover cursor-pointer"
                       >
-                        Message
+                        Open Chat
                       </button>
                     </div>
                   );
