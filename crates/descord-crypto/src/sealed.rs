@@ -183,6 +183,7 @@ pub fn unseal_message(
 
     let inner_bytes = unpad_sealed(&padded)?;
     let inner: InnerSealedContent = serde_json::from_slice(&inner_bytes)?;
+    inner.sender.validate_peer_id()?;
     let payload_bytes = serde_json::to_vec(&inner.payload)?;
     inner
         .sender
@@ -220,5 +221,57 @@ mod tests {
             SealedPayload::PlainBytes(s) => assert_eq!(s, "top secret"),
             _ => panic!("unexpected payload"),
         }
+    }
+
+    #[test]
+    fn sealed_sender_rejects_spoofed_peer_id() {
+        let attacker = LocalIdentity::generate(Some("mallory".into()));
+        let victim_friend = LocalIdentity::generate(Some("alice".into()));
+        let bob = LocalIdentity::generate(Some("bob".into()));
+
+        // Mallory crafts a SealedEnvelope using her own keys to sign, but sets sender.peer_id to Alice's.
+        let payload = SealedPayload::PlainBytes("impersonated!".into());
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let signature = attacker.sign(&payload_bytes);
+        let mut fake_sender = attacker.public_identity();
+        fake_sender.peer_id = victim_friend.public_identity().peer_id;
+
+        let inner = InnerSealedContent {
+            sender: fake_sender,
+            payload,
+            signature,
+        };
+        let inner_bytes = serde_json::to_vec(&inner).unwrap();
+        let padded = pad_sealed(&inner_bytes);
+
+        let bob_pub = bob.public_identity();
+        let bob_dh = bob_pub.dh_public_key_bytes().unwrap();
+        let eph_secret = EphemeralSecret::random_from_rng(OsRng);
+        let eph_pub = X25519PublicKey::from(&eph_secret);
+        let eph_b64 = B64.encode(eph_pub.as_bytes());
+        let shared = eph_secret.diffie_hellman(&bob_dh).to_bytes();
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let key = derive_sealed_key(&shared, &bob_pub.peer_id, &eph_b64);
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &padded,
+                    aad: bob_pub.peer_id.as_bytes(),
+                },
+            )
+            .unwrap();
+
+        let forged = SealedEnvelope {
+            version: 1,
+            recipient_peer_id: bob_pub.peer_id,
+            ephemeral_pub_key: eph_b64,
+            nonce: B64.encode(nonce_bytes),
+            ciphertext: B64.encode(ct),
+        };
+
+        assert!(unseal_message(&bob, &forged).is_err());
     }
 }

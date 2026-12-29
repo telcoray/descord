@@ -98,17 +98,37 @@ impl StealthMetaAddress {
 pub struct StealthKeyBundle {
     pub spending_secret: [u8; 32],
     pub viewing_secret: [u8; 32],
+    /// Dedicated primary EOA secret key, strictly decoupled from `spending_secret`
+    /// so sharing the ERC-5564 meta-address never reveals the user's primary wallet address.
+    #[serde(default)]
+    pub eoa_secret: Option<[u8; 32]>,
 }
 
 impl StealthKeyBundle {
-    /// Generate a fresh random ERC-5564 spending + viewing keypair.
+    /// Generate a fresh random ERC-5564 spending + viewing keypair and an independent EOA key.
     pub fn generate() -> Self {
         let spend = SecretKey::random(&mut OsRng);
         let view = SecretKey::random(&mut OsRng);
+        let eoa = SecretKey::random(&mut OsRng);
         Self {
             spending_secret: spend.to_bytes().into(),
             viewing_secret: view.to_bytes().into(),
+            eoa_secret: Some(eoa.to_bytes().into()),
         }
+    }
+
+    /// Return the primary EOA private key, strictly decoupled from `spending_secret`.
+    /// For legacy vaults created before `eoa_secret` existed, derives a domain-separated key
+    /// using both `viewing_secret` and `spending_secret` so it cannot be linked to `spending_pub_key`.
+    pub fn primary_eoa_secret(&self) -> [u8; 32] {
+        if let Some(secret) = self.eoa_secret {
+            return secret;
+        }
+        let mut buf = Vec::with_capacity(80);
+        buf.extend_from_slice(b"descord-primary-eoa-v1");
+        buf.extend_from_slice(&self.viewing_secret);
+        buf.extend_from_slice(&self.spending_secret);
+        keccak256(&buf)
     }
 
     pub fn meta_address(&self) -> Result<StealthMetaAddress> {

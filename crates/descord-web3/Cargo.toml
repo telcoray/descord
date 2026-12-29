@@ -10,6 +10,7 @@ descord-net = { path = "../descord-net" }
 hex.workspace = true
 k256.workspace = true
 rand.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "socks"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

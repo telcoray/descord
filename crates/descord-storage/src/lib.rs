@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use descord_crypto::{
     group::GroupState,
     identity::{IdentitySecretBundle, LocalIdentity, PeerIdentity},
-    ratchet::RatchetSession,
-    vault::{open_vault, seal_vault, EncryptedVaultBlob},
+    ratchet::{PrekeyBundle, RatchetSession, SignedPrekeyPair},
+    vault::{open_vault_with_key, seal_vault_with_key, EncryptedVaultBlob, VaultKey},
     CryptoError,
 };
 use descord_web3::{
@@ -43,6 +43,8 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 pub struct StoredContact {
     pub identity: PeerIdentity,
     pub endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prekey_bundle: Option<PrekeyBundle>,
     pub added_at: DateTime<Utc>,
 }
 
@@ -97,6 +99,8 @@ impl Default for StoredPrivacySettings {
 #[derive(Serialize, Deserialize)]
 struct VaultState {
     identity: IdentitySecretBundle,
+    #[serde(default)]
+    signed_prekey: Option<SignedPrekeyPair>,
     contacts: HashMap<String, StoredContact>,
     messages: HashMap<String, Vec<StoredMessage>>,
     #[serde(default)]
@@ -118,8 +122,9 @@ struct VaultState {
 /// Handle to an unlocked, encrypted local vault file.
 pub struct EncryptedStore {
     path: PathBuf,
-    passphrase: String,
+    vault_key: VaultKey,
     identity: LocalIdentity,
+    signed_prekey: SignedPrekeyPair,
     contacts: HashMap<String, StoredContact>,
     messages: HashMap<String, Vec<StoredMessage>>,
     ratchet_sessions: HashMap<String, RatchetSession>,
@@ -143,11 +148,15 @@ impl EncryptedStore {
             return Err(StorageError::AlreadyExists(path.display().to_string()));
         }
 
+        let passphrase = passphrase.into();
+        let vault_key = VaultKey::derive_new(&passphrase)?;
         let identity = LocalIdentity::generate(display_name);
+        let signed_prekey = SignedPrekeyPair::generate(&identity);
         let store = Self {
             path,
-            passphrase: passphrase.into(),
+            vault_key,
             identity,
+            signed_prekey,
             contacts: HashMap::new(),
             messages: HashMap::new(),
             ratchet_sessions: HashMap::new(),
@@ -172,12 +181,18 @@ impl EncryptedStore {
         let passphrase = passphrase.into();
         let raw = fs::read_to_string(&path)?;
         let blob: EncryptedVaultBlob = serde_json::from_str(&raw)?;
-        let state: VaultState = open_vault(&passphrase, &blob)?;
+        let vault_key = VaultKey::derive_from_blob(&passphrase, &blob)?;
+        let state: VaultState = open_vault_with_key(&vault_key, &blob)?;
+        let identity = LocalIdentity::from_bundle(state.identity);
+        let signed_prekey = state
+            .signed_prekey
+            .unwrap_or_else(|| SignedPrekeyPair::generate(&identity));
 
         Ok(Self {
             path,
-            passphrase,
-            identity: LocalIdentity::from_bundle(state.identity),
+            vault_key,
+            identity,
+            signed_prekey,
             contacts: state.contacts,
             messages: state.messages,
             ratchet_sessions: state.ratchet_sessions,
@@ -202,6 +217,7 @@ impl EncryptedStore {
 
         let state = VaultState {
             identity: self.identity.to_bundle(),
+            signed_prekey: Some(self.signed_prekey.clone()),
             contacts: self.contacts.clone(),
             messages: self.messages.clone(),
             ratchet_sessions: self.ratchet_sessions.clone(),
@@ -213,7 +229,7 @@ impl EncryptedStore {
             shielded_ledger: self.shielded_ledger.clone(),
         };
 
-        let blob = seal_vault(&self.passphrase, &state)?;
+        let blob = seal_vault_with_key(&self.vault_key, &state)?;
         let serialized = serde_json::to_string_pretty(&blob)?;
 
         let tmp_path = self.path.with_extension("vault.tmp");
@@ -224,6 +240,14 @@ impl EncryptedStore {
 
     pub fn identity(&self) -> &LocalIdentity {
         &self.identity
+    }
+
+    pub fn signed_prekey(&self) -> &SignedPrekeyPair {
+        &self.signed_prekey
+    }
+
+    pub fn signed_prekey_bundle(&self) -> PrekeyBundle {
+        self.signed_prekey.to_bundle(&self.identity)
     }
 
     pub fn public_identity(&self) -> PeerIdentity {
@@ -240,10 +264,20 @@ impl EncryptedStore {
         &mut self,
         identity: PeerIdentity,
         endpoint: Option<String>,
+        prekey_bundle: Option<PrekeyBundle>,
     ) -> Result<StoredContact> {
+        identity.validate_peer_id()?;
+        if let Some(existing) = self.contacts.get(&identity.peer_id) {
+            if existing.identity.signing_public_key != identity.signing_public_key
+                || existing.identity.dh_public_key != identity.dh_public_key
+            {
+                return Err(StorageError::Crypto(CryptoError::InvalidSignature));
+            }
+        }
         let contact = StoredContact {
             identity: identity.clone(),
             endpoint,
+            prekey_bundle,
             added_at: Utc::now(),
         };
         self.contacts.insert(identity.peer_id, contact.clone());
@@ -409,8 +443,17 @@ mod tests {
                 EncryptedStore::create(&vault_path, "super-secret", Some("alice".into()))
                     .expect("create vault");
             store
-                .upsert_contact(bob_pub.clone(), Some("127.0.0.1:9001".into()))
+                .upsert_contact(bob_pub.clone(), Some("127.0.0.1:9001".into()), None)
                 .expect("add contact");
+
+            // Regression test: attempting to overwrite Bob's contact with spoofed keys must fail.
+            let mallory = LocalIdentity::generate(Some("mallory".into()));
+            let mut spoofed_bob = mallory.public_identity();
+            spoofed_bob.peer_id = bob_pub.peer_id.clone();
+            assert!(store
+                .upsert_contact(spoofed_bob, Some("127.0.0.1:9999".into()), None)
+                .is_err());
+
             let self_id = store.public_identity().peer_id;
             store
                 .append_message(&bob_pub.peer_id, self_id, "hello privately".into(), true)

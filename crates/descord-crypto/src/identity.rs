@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::{CryptoError, Result};
+use crate::{ratchet::PrekeyBundle, CryptoError, Result};
 
 /// Public representation of a Descord peer identity.
 /// Completely decoupled from any on-chain wallet address.
@@ -54,6 +54,26 @@ impl PeerIdentity {
         vk.verify(message, &sig)
             .map_err(|_| CryptoError::InvalidSignature)
     }
+
+    /// Recompute the expected `peer_id` from `(signing_public_key || dh_public_key)`.
+    pub fn expected_peer_id(&self) -> Result<String> {
+        let vk = self.verifying_key()?;
+        let dh = self.dh_public_key_bytes()?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"descord-peer-id-v1");
+        hasher.update(vk.as_bytes());
+        hasher.update(dh.as_bytes());
+        Ok(hex::encode(&hasher.finalize().as_bytes()[..16]))
+    }
+
+    /// Cryptographically verify that `self.peer_id` matches the BLAKE3 fingerprint of
+    /// `signing_public_key` and `dh_public_key`. Prevents peer_id spoofing/impersonation.
+    pub fn validate_peer_id(&self) -> Result<()> {
+        if self.peer_id != self.expected_peer_id()? {
+            return Err(CryptoError::InvalidSignature);
+        }
+        Ok(())
+    }
 }
 
 /// Out-of-band signed contact invite ticket (shareable via QR or secure channel).
@@ -62,17 +82,35 @@ pub struct ContactTicket {
     pub identity: PeerIdentity,
     /// Optional P2P endpoint address (e.g. Iroh NodeAddr JSON/ticket).
     pub endpoint: Option<String>,
-    /// Ed25519 signature over canonical identity + endpoint bytes.
+    /// Optional signed X3DH prekey bundle enabling immediate Double Ratchet sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prekey_bundle: Option<PrekeyBundle>,
+    /// Ed25519 signature over canonical identity + endpoint + prekey bytes.
     pub signature: String,
 }
 
 impl ContactTicket {
     pub fn verify(&self) -> Result<()> {
-        let payload = Self::canonical_payload(&self.identity, self.endpoint.as_deref())?;
+        self.identity.validate_peer_id()?;
+        if let Some(bundle) = &self.prekey_bundle {
+            if bundle.identity != self.identity {
+                return Err(CryptoError::InvalidSignature);
+            }
+            let _ = bundle.verify()?;
+        }
+        let payload = Self::canonical_payload(
+            &self.identity,
+            self.endpoint.as_deref(),
+            self.prekey_bundle.as_ref(),
+        )?;
         self.identity.verify_signature(&payload, &self.signature)
     }
 
-    fn canonical_payload(identity: &PeerIdentity, endpoint: Option<&str>) -> Result<Vec<u8>> {
+    fn canonical_payload(
+        identity: &PeerIdentity,
+        endpoint: Option<&str>,
+        prekey_bundle: Option<&PrekeyBundle>,
+    ) -> Result<Vec<u8>> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"descord-contact-ticket-v1");
         hasher.update(identity.peer_id.as_bytes());
@@ -83,6 +121,10 @@ impl ContactTicket {
         }
         if let Some(ep) = endpoint {
             hasher.update(ep.as_bytes());
+        }
+        if let Some(bundle) = prekey_bundle {
+            hasher.update(bundle.signed_prekey_pub.as_bytes());
+            hasher.update(bundle.signed_prekey_sig.as_bytes());
         }
         Ok(hasher.finalize().as_bytes().to_vec())
     }
@@ -175,12 +217,25 @@ impl LocalIdentity {
     }
 
     pub fn create_contact_ticket(&self, endpoint: Option<String>) -> Result<ContactTicket> {
+        self.create_contact_ticket_with_prekey(endpoint, None)
+    }
+
+    pub fn create_contact_ticket_with_prekey(
+        &self,
+        endpoint: Option<String>,
+        prekey_bundle: Option<PrekeyBundle>,
+    ) -> Result<ContactTicket> {
         let identity = self.public_identity();
-        let payload = ContactTicket::canonical_payload(&identity, endpoint.as_deref())?;
+        let payload = ContactTicket::canonical_payload(
+            &identity,
+            endpoint.as_deref(),
+            prekey_bundle.as_ref(),
+        )?;
         let signature = self.sign(&payload);
         Ok(ContactTicket {
             identity,
             endpoint,
+            prekey_bundle,
             signature,
         })
     }
@@ -201,5 +256,20 @@ mod tests {
         let mut tampered = ticket.clone();
         tampered.endpoint = Some("iroh://attacker".into());
         assert!(tampered.verify().is_err());
+
+        // Regression test: spoofing another peer's peer_id with attacker's own keys must fail.
+        let bob = LocalIdentity::generate(Some("bob".into()));
+        let mut spoofed = alice
+            .create_contact_ticket(Some("iroh://attacker".into()))
+            .unwrap();
+        spoofed.identity.peer_id = bob.public_identity().peer_id;
+        let payload = ContactTicket::canonical_payload(
+            &spoofed.identity,
+            spoofed.endpoint.as_deref(),
+            None,
+        )
+        .unwrap();
+        spoofed.signature = alice.sign(&payload);
+        assert!(spoofed.verify().is_err());
     }
 }

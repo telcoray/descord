@@ -5,6 +5,7 @@ use descord_crypto::{
     e2ee::decrypt_message,
     group::GroupState,
     identity::{ContactTicket, PeerIdentity},
+    ratchet::RatchetSession,
     sealed::{seal_message, unseal_message, SealedPayload},
 };
 use descord_net::{privacy::PrivacyTransportConfig, IrohNode, IrohSender, PeerNode, WirePacket};
@@ -74,16 +75,38 @@ async fn handle_incoming_packet(
         WirePacket::Sealed(sealed_env) => match unseal_message(store.identity(), &sealed_env) {
             Ok(unsealed) => {
                 let sender_id = unsealed.sender.peer_id.clone();
+                // Pin check: if sender is already a saved contact, public keys must match verbatim.
+                if let Some(existing) = store.get_contact(&sender_id) {
+                    if existing.identity.signing_public_key != unsealed.sender.signing_public_key
+                        || existing.identity.dh_public_key != unsealed.sender.dh_public_key
+                    {
+                        warn!("Rejected SealedEnvelope with mismatched keys for known peer {sender_id}");
+                        return;
+                    }
+                }
                 let plaintext_opt = match unsealed.payload {
                     SealedPayload::PlainBytes(s) => Some(s),
-                    SealedPayload::Ratchet(rm) => store
-                        .get_ratchet_session(&sender_id)
-                        .cloned()
-                        .and_then(|mut sess| {
+                    SealedPayload::Ratchet(rm) => {
+                        let maybe_session =
+                            if let Some(sess) = store.get_ratchet_session(&sender_id).cloned() {
+                                Some(sess)
+                            } else if let Some(x3dh_init) = rm.x3dh_init.as_ref() {
+                                RatchetSession::respond(
+                                    store.identity(),
+                                    store.signed_prekey(),
+                                    x3dh_init,
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+
+                        maybe_session.and_then(|mut sess| {
                             let pt = sess.decrypt(&rm).ok()?;
                             let _ = store.save_ratchet_session(sess);
                             Some(String::from_utf8_lossy(&pt).into_owned())
-                        }),
+                        })
+                    }
                 };
                 if let Some(content) = plaintext_opt {
                     if let Ok(saved) =
@@ -133,6 +156,13 @@ async fn handle_incoming_packet(
             match GroupState::apply_epoch_share(store.identity(), &contact.identity, &envelope) {
                 Ok(new_group) => {
                     if let Some(existing) = store.get_group(&new_group.group_id) {
+                        if !existing.members.contains_key(&envelope.sender_peer_id) {
+                            warn!(
+                                "Rejected GroupEpochShare for group {} from non-member {}",
+                                new_group.group_id, envelope.sender_peer_id
+                            );
+                            return;
+                        }
                         if existing.epoch >= new_group.epoch {
                             return;
                         }
@@ -299,7 +329,7 @@ async fn export_contact_ticket(state: State<'_, AppState>) -> Result<ContactTick
     let endpoint = live_iroh.or(state.endpoint.lock().await.clone());
     store
         .identity()
-        .create_contact_ticket(endpoint)
+        .create_contact_ticket_with_prekey(endpoint, Some(store.signed_prekey_bundle()))
         .map_err(|e| e.to_string())
 }
 
@@ -312,7 +342,7 @@ async fn import_contact_ticket(
     let mut guard = state.store.lock().await;
     let store = guard.as_mut().ok_or("Vault is locked")?;
     store
-        .upsert_contact(ticket.identity, ticket.endpoint)
+        .upsert_contact(ticket.identity, ticket.endpoint, ticket.prekey_bundle)
         .map_err(|e| e.to_string())
 }
 
@@ -357,6 +387,16 @@ async fn send_p2p_message(
             .ok_or("Contact has no P2P endpoint")?;
 
         let payload = if let Some(mut sess) = store.get_ratchet_session(&peer_id).cloned() {
+            let rm = sess
+                .encrypt(trimmed.as_bytes())
+                .map_err(|e| e.to_string())?;
+            store
+                .save_ratchet_session(sess)
+                .map_err(|e| e.to_string())?;
+            SealedPayload::Ratchet(rm)
+        } else if let Some(bundle) = contact.prekey_bundle.as_ref() {
+            let mut sess = RatchetSession::initiate(store.identity(), bundle)
+                .map_err(|e| e.to_string())?;
             let rm = sess
                 .encrypt(trimmed.as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -624,7 +664,8 @@ struct BroadcastTxResult {
 async fn get_wallet_address(state: State<'_, AppState>) -> Result<String, String> {
     let guard = state.store.lock().await;
     let store = guard.as_ref().ok_or("Vault is locked")?;
-    secret_key_to_eth_address(&store.stealth_keys().spending_secret).map_err(|e| e.to_string())
+    let eoa_secret = store.stealth_keys().primary_eoa_secret();
+    secret_key_to_eth_address(&eoa_secret).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -632,8 +673,8 @@ async fn get_onchain_balance(state: State<'_, AppState>) -> Result<String, Strin
     let (address, cfg) = {
         let guard = state.store.lock().await;
         let store = guard.as_ref().ok_or("Vault is locked")?;
-        let addr = secret_key_to_eth_address(&store.stealth_keys().spending_secret)
-            .map_err(|e| e.to_string())?;
+        let eoa_secret = store.stealth_keys().primary_eoa_secret();
+        let addr = secret_key_to_eth_address(&eoa_secret).map_err(|e| e.to_string())?;
         (addr, store.web3_config().clone())
     };
     get_eth_balance(&cfg, &address)
@@ -678,9 +719,8 @@ async fn sign_and_broadcast_eip1559_tx(
             value_wei: value,
             data_hex: data_hex.unwrap_or_default(),
         };
-        let signed = tx
-            .sign(&store.stealth_keys().spending_secret)
-            .map_err(|e| e.to_string())?;
+        let eoa_secret = store.stealth_keys().primary_eoa_secret();
+        let signed = tx.sign(&eoa_secret).map_err(|e| e.to_string())?;
         (signed, cfg)
     };
 
@@ -988,6 +1028,85 @@ async fn encode_shielded_deposit(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn sign_stealth_sweep_tx(
+    state: State<'_, AppState>,
+    announcement: StealthAnnouncement,
+    to: String,
+    value_wei: String,
+    nonce: u64,
+    max_priority_fee_gwei: String,
+    max_fee_gwei: String,
+    gas_limit: u64,
+    broadcast: bool,
+) -> Result<BroadcastTxResult, String> {
+    let value: u128 = value_wei
+        .parse()
+        .map_err(|_| "value_wei must be an unsigned integer string".to_string())?;
+    let prio_gwei: u128 = max_priority_fee_gwei
+        .parse()
+        .map_err(|_| "max_priority_fee_gwei must be an unsigned integer string".to_string())?;
+    let max_gwei: u128 = max_fee_gwei
+        .parse()
+        .map_err(|_| "max_fee_gwei must be an unsigned integer string".to_string())?;
+
+    let (signed, cfg) = {
+        let guard = state.store.lock().await;
+        let store = guard.as_ref().ok_or("Vault is locked")?;
+        let key_hex = store
+            .stealth_keys()
+            .scan_and_derive_key(&announcement)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Stealth announcement does not belong to this vault".to_string())?;
+        let key_bytes = hex::decode(key_hex).map_err(|e| e.to_string())?;
+        let key_arr: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| "invalid derived stealth key length".to_string())?;
+        let cfg = store.web3_config().clone();
+        let tx = Eip1559Tx {
+            chain_id: cfg.chain_id,
+            nonce,
+            max_priority_fee_per_gas: prio_gwei.saturating_mul(1_000_000_000),
+            max_fee_per_gas: max_gwei.saturating_mul(1_000_000_000),
+            gas_limit,
+            to,
+            value_wei: value,
+            data_hex: String::new(),
+        };
+        let signed = tx.sign(&key_arr).map_err(|e| e.to_string())?;
+        (signed, cfg)
+    };
+
+    let broadcast_tx_hash = if broadcast {
+        let hash = if cfg.private_mempool_only {
+            send_private_raw_transaction(&cfg, &signed.raw_tx_hex)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            let val = json_rpc_call(
+                &cfg,
+                "eth_sendRawTransaction",
+                serde_json::json!([signed.raw_tx_hex]),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            val.as_str()
+                .map(ToString::to_string)
+                .ok_or_else(|| "expected tx hash string from RPC".to_string())?
+        };
+        Some(hash)
+    } else {
+        None
+    };
+
+    Ok(BroadcastTxResult {
+        signed,
+        broadcast_tx_hash,
+        via_private_mempool: cfg.private_mempool_only,
+    })
+}
+
 #[tauri::command]
 async fn verify_account_state_helios(
     state: State<'_, AppState>,
@@ -998,8 +1117,10 @@ async fn verify_account_state_helios(
         let store = guard.as_ref().ok_or("Vault is locked")?;
         let addr = match address {
             Some(a) if !a.trim().is_empty() => a,
-            _ => secret_key_to_eth_address(&store.stealth_keys().spending_secret)
-                .map_err(|e| e.to_string())?,
+            _ => {
+                let eoa_secret = store.stealth_keys().primary_eoa_secret();
+                secret_key_to_eth_address(&eoa_secret).map_err(|e| e.to_string())?
+            }
         };
         (addr, store.web3_config().clone())
     };
@@ -1041,6 +1162,7 @@ pub fn run() {
             get_wallet_address,
             get_onchain_balance,
             sign_and_broadcast_eip1559_tx,
+            sign_stealth_sweep_tx,
             send_stealth_payment_notice,
             scan_onchain_stealth_logs,
             get_stealth_meta_address,

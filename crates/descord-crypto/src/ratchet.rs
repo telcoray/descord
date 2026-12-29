@@ -15,7 +15,7 @@ use chacha20poly1305::{
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     e2ee::{pad_plaintext, unpad_plaintext},
@@ -36,9 +36,12 @@ pub struct PrekeyBundle {
 }
 
 /// Private side of a signed prekey (stored locally in encrypted vault).
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SignedPrekeyPair {
     pub secret: [u8; 32],
+    #[zeroize(skip)]
     pub public: [u8; 32],
+    #[zeroize(skip)]
     pub signature: String,
 }
 
@@ -66,6 +69,7 @@ impl SignedPrekeyPair {
 
 impl PrekeyBundle {
     pub fn verify(&self) -> Result<X25519PublicKey> {
+        self.identity.validate_peer_id()?;
         let spk_bytes = B64
             .decode(&self.signed_prekey_pub)
             .map_err(|e| CryptoError::InvalidKey(e.to_string()))?;

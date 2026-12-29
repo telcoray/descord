@@ -271,6 +271,26 @@ export const rustCore = {
       dataHex: params.dataHex ?? null,
       broadcast: params.broadcast,
     }),
+  signStealthSweepTx: (params: {
+    announcement: StealthAnnouncement;
+    to: string;
+    valueWei: string;
+    nonce: number;
+    maxPriorityFeeGwei: string;
+    maxFeeGwei: string;
+    gasLimit: number;
+    broadcast: boolean;
+  }) =>
+    invokeRust<BroadcastTxResult>("sign_stealth_sweep_tx", {
+      announcement: params.announcement,
+      to: params.to,
+      valueWei: params.valueWei,
+      nonce: params.nonce,
+      maxPriorityFeeGwei: params.maxPriorityFeeGwei,
+      maxFeeGwei: params.maxFeeGwei,
+      gasLimit: params.gasLimit,
+      broadcast: params.broadcast,
+    }),
   sendStealthPaymentNotice: (
     peerId: string,
     recipientMetaUri: string,

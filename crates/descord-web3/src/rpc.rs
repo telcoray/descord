@@ -48,12 +48,17 @@ fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
     Ok((host, port, path))
 }
 
-/// Execute a JSON-RPC 2.0 call, routing through Tor SOCKS5 when `config.rpc_over_tor` is true.
+/// Execute a JSON-RPC 2.0 call over `http://` or `https://`, routing through
+/// Tor SOCKS5 (`socks5h://` for remote DNS resolution) when `config.rpc_over_tor` is true.
 pub async fn json_rpc_call(
     config: &Web3PrivacyConfig,
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    if config.rpc_endpoint.starts_with("https://") {
+        return json_rpc_call_https(config, method, params).await;
+    }
+
     let (host, port, path) = parse_http_url(&config.rpc_endpoint)?;
 
     let mut stream = if config.rpc_over_tor {
@@ -94,6 +99,50 @@ pub async fn json_rpc_call(
         .ok_or_else(|| Web3Error::RpcError("malformed HTTP response".into()))?;
 
     let parsed: JsonRpcResponse = serde_json::from_str(resp_body.trim())?;
+    if let Some(err) = parsed.error {
+        return Err(Web3Error::RpcError(err.to_string()));
+    }
+    parsed
+        .result
+        .ok_or_else(|| Web3Error::RpcError("empty JSON-RPC result".into()))
+}
+
+async fn json_rpc_call_https(
+    config: &Web3PrivacyConfig,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let mut builder = reqwest::Client::builder();
+    if config.rpc_over_tor {
+        let proxy_url = format!("socks5h://{}", config.tor_socks5_addr);
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|e| Web3Error::RpcError(format!("invalid Tor SOCKS5 proxy: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| Web3Error::RpcError(format!("failed to build HTTPS RPC client: {e}")))?;
+
+    let payload = JsonRpcRequest {
+        jsonrpc: "2.0",
+        id: 1,
+        method,
+        params,
+    };
+
+    let resp = client
+        .post(&config.rpc_endpoint)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| Web3Error::RpcError(format!("HTTPS RPC request failed: {e}")))?;
+
+    let parsed: JsonRpcResponse = resp
+        .json()
+        .await
+        .map_err(|e| Web3Error::RpcError(format!("invalid JSON-RPC response: {e}")))?;
+
     if let Some(err) = parsed.error {
         return Err(Web3Error::RpcError(err.to_string()));
     }

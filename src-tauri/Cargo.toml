@@ -19,6 +19,7 @@ descord-crypto = { path = "../crates/descord-crypto" }
 descord-net = { path = "../crates/descord-net" }
 descord-storage = { path = "../crates/descord-storage" }
 descord-web3 = { path = "../crates/descord-web3" }
+hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
