@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,10 +155,10 @@ func TestLibp2pBackpressure200MessagesAllAcked(t *testing.T) {
 	}
 	defer func() { _ = bobNode.Close() }()
 
-	received := 0
+	var received atomic.Int32 // the handler runs on libp2p goroutines
 	bobNode.SetHandler(func(pkt *WirePacket) error {
 		if pkt.Sealed != nil {
-			received++
+			received.Add(1)
 		}
 		return nil
 	})
@@ -178,8 +179,8 @@ func TestLibp2pBackpressure200MessagesAllAcked(t *testing.T) {
 		}
 	}
 
-	if received != total {
-		t.Fatalf("expected all %d ACKed messages to arrive, got %d", total, received)
+	if n := received.Load(); n != total {
+		t.Fatalf("expected all %d ACKed messages to arrive, got %d", total, n)
 	}
 }
 

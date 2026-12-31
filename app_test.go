@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	dcrypto "github.com/telcoray/descord/internal/crypto"
@@ -145,10 +146,9 @@ func TestRejectedMessageDoesNotBlockQueue(t *testing.T) {
 	assertStatuses(t, alice, bobID, storage.DeliveryQueued, storage.DeliveryQueued)
 
 	// Bob's real handler can never open the first envelope once it is corrupted.
-	first := true
+	var corrupted atomic.Bool
 	bob.node.SetHandler(func(pkt *p2pnet.WirePacket) error {
-		if first {
-			first = false
+		if corrupted.CompareAndSwap(false, true) {
 			pkt.Sealed.Ciphertext = "AAAA"
 		}
 		return bob.handleIncomingPacket(pkt)
