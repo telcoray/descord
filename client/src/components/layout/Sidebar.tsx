@@ -32,7 +32,7 @@ export function Sidebar({
           Descord P2P
         </span>
         <span className="rounded bg-dc-green/20 px-2 py-0.5 text-[10px] font-bold uppercase text-dc-green">
-          Iroh
+          libp2p
         </span>
       </div>
 

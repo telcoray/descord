@@ -1,5 +1,5 @@
 /**
- * Typed IPC bridge to the local Rust core when running inside the Tauri v2 desktop app.
+ * Typed IPC bridge to the local Go (Wails v2) desktop backend.
  * No keys or secrets ever touch browser storage.
  */
 
@@ -144,118 +144,76 @@ export interface VerifiedAccountState {
   proof_verified: boolean;
 }
 
-interface TauriEvent<T> {
-  event: string;
-  id: number;
-  payload: T;
-}
+type WailsAppBindings = Record<string, (...args: unknown[]) => Promise<unknown>>;
 
-interface TauriInternals {
-  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-  transformCallback: <T>(callback: (response: T) => void, once?: boolean) => number;
-  unregisterCallback?: (id: number) => void;
+interface WailsRuntime {
+  EventsOn: (eventName: string, callback: (...data: unknown[]) => void) => () => void;
 }
 
 declare global {
   interface Window {
-    __TAURI_INTERNALS__?: TauriInternals;
+    go?: { main?: { App?: WailsAppBindings } };
+    runtime?: WailsRuntime;
   }
 }
 
 export function isTauriRuntime(): boolean {
-  return typeof window !== "undefined" && !!window.__TAURI_INTERNALS__;
+  return typeof window !== "undefined" && !!window.go?.main?.App;
 }
 
-function invokeRust<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!window.__TAURI_INTERNALS__) {
+function callGo<T>(method: string, ...args: unknown[]): Promise<T> {
+  const app = window.go?.main?.App;
+  if (!app || typeof app[method] !== "function") {
     return Promise.reject(
-      new Error("Tauri runtime not detected. Launch Descord via the desktop app.")
+      new Error(`Desktop runtime not detected (${method}). Launch Descord via the Go + Wails desktop app.`)
     );
   }
-  return window.__TAURI_INTERNALS__.invoke<T>(cmd, args);
+  return app[method](...args) as Promise<T>;
 }
 
-/**
- * Subscribe to a Tauri v2 backend event without requiring extra JS packages.
- */
-export function listenTauriEvent<T>(
+function listenDesktopEvent<T>(
   eventName: string,
   handler: (payload: T) => void
 ): () => void {
-  const internals = window.__TAURI_INTERNALS__;
-  if (!internals) return () => {};
-
-  const callbackId = internals.transformCallback<TauriEvent<T>>((evt) => {
-    handler(evt.payload);
+  const rt = window.runtime;
+  if (!rt || typeof rt.EventsOn !== "function") return () => {};
+  return rt.EventsOn(eventName, (payload: unknown) => {
+    handler(payload as T);
   });
-
-  let eventId: number | null = null;
-  let cancelled = false;
-
-  internals
-    .invoke<number>("plugin:event|listen", {
-      event: eventName,
-      target: { kind: "Any" },
-      handler: callbackId,
-    })
-    .then((id) => {
-      if (cancelled) {
-        internals
-          .invoke("plugin:event|unlisten", { event: eventName, eventId: id })
-          .catch(() => {});
-      } else {
-        eventId = id;
-      }
-    })
-    .catch((err) => console.error(`Failed to listen to ${eventName}:`, err));
-
-  return () => {
-    cancelled = true;
-    if (eventId !== null) {
-      internals
-        .invoke("plugin:event|unlisten", { event: eventName, eventId })
-        .catch(() => {});
-    }
-    internals.unregisterCallback?.(callbackId);
-  };
 }
 
 export const rustCore = {
-  vaultExists: () => invokeRust<boolean>("vault_exists"),
+  vaultExists: () => callGo<boolean>("VaultExists"),
   createVault: (passphrase: string, displayName?: string) =>
-    invokeRust<PeerIdentity>("create_vault", {
-      passphrase,
-      displayName: displayName ?? null,
-    }),
+    callGo<PeerIdentity>("CreateVault", passphrase, displayName ?? null),
   unlockVault: (passphrase: string) =>
-    invokeRust<PeerIdentity>("unlock_vault", { passphrase }),
-  getIdentity: () => invokeRust<PeerIdentity>("get_identity"),
-  exportContactTicket: () => invokeRust<ContactTicket>("export_contact_ticket"),
+    callGo<PeerIdentity>("UnlockVault", passphrase),
+  getIdentity: () => callGo<PeerIdentity>("GetIdentity"),
+  exportContactTicket: () => callGo<ContactTicket>("ExportContactTicket"),
   importContactTicket: (ticket: ContactTicket) =>
-    invokeRust<StoredContact>("import_contact_ticket", { ticket }),
-  listContacts: () => invokeRust<StoredContact[]>("list_contacts"),
-  getMessages: (peerId: string) =>
-    invokeRust<StoredMessage[]>("get_messages", { peerId }),
+    callGo<StoredContact>("ImportContactTicket", ticket),
+  listContacts: () => callGo<StoredContact[]>("ListContacts"),
+  getMessages: (peerId: string) => callGo<StoredMessage[]>("GetMessages", peerId),
   sendP2pMessage: (peerId: string, content: string) =>
-    invokeRust<StoredMessage>("send_p2p_message", { peerId, content }),
+    callGo<StoredMessage>("SendP2pMessage", peerId, content),
   retryQueuedMessages: (peerId?: string) =>
-    invokeRust<number>("retry_queued_messages", { peerId: peerId ?? null }),
-  getPrivacySettings: () => invokeRust<PrivacySettings>("get_privacy_settings"),
+    callGo<number>("RetryQueuedMessages", peerId ?? null),
+  getPrivacySettings: () => callGo<PrivacySettings>("GetPrivacySettings"),
   updatePrivacySettings: (settings: PrivacySettings) =>
-    invokeRust<PrivacySettings>("update_privacy_settings", { settings }),
+    callGo<PrivacySettings>("UpdatePrivacySettings", settings),
   createGroup: (groupId: string, name: string) =>
-    invokeRust<GroupInfo>("create_group", { groupId, name }),
-  listGroups: () => invokeRust<GroupInfo[]>("list_groups"),
+    callGo<GroupInfo>("CreateGroup", groupId, name),
+  listGroups: () => callGo<GroupInfo[]>("ListGroups"),
   addGroupMember: (groupId: string, peerId: string) =>
-    invokeRust<GroupInfo>("add_group_member", { groupId, peerId }),
+    callGo<GroupInfo>("AddGroupMember", groupId, peerId),
   removeGroupMember: (groupId: string, peerId: string) =>
-    invokeRust<GroupInfo>("remove_group_member", { groupId, peerId }),
+    callGo<GroupInfo>("RemoveGroupMember", groupId, peerId),
   getGroupMessages: (groupId: string) =>
-    invokeRust<StoredGroupMessage[]>("get_group_messages", { groupId }),
+    callGo<StoredGroupMessage[]>("GetGroupMessages", groupId),
   sendGroupMessage: (groupId: string, content: string) =>
-    invokeRust<StoredGroupMessage>("send_group_message", { groupId, content }),
-  getWalletAddress: () => invokeRust<string>("get_wallet_address"),
-  getOnchainBalance: () => invokeRust<string>("get_onchain_balance"),
+    callGo<StoredGroupMessage>("SendGroupMessage", groupId, content),
+  getWalletAddress: () => callGo<string>("GetWalletAddress"),
+  getOnchainBalance: () => callGo<string>("GetOnchainBalance"),
   signAndBroadcastEip1559Tx: (params: {
     to: string;
     valueWei: string;
@@ -266,16 +224,17 @@ export const rustCore = {
     dataHex?: string;
     broadcast: boolean;
   }) =>
-    invokeRust<BroadcastTxResult>("sign_and_broadcast_eip1559_tx", {
-      to: params.to,
-      valueWei: params.valueWei,
-      nonce: params.nonce,
-      maxPriorityFeeGwei: params.maxPriorityFeeGwei,
-      maxFeeGwei: params.maxFeeGwei,
-      gasLimit: params.gasLimit,
-      dataHex: params.dataHex ?? null,
-      broadcast: params.broadcast,
-    }),
+    callGo<BroadcastTxResult>(
+      "SignAndBroadcastEip1559Tx",
+      params.to,
+      params.valueWei,
+      params.nonce,
+      params.maxPriorityFeeGwei,
+      params.maxFeeGwei,
+      params.gasLimit,
+      params.dataHex ?? null,
+      params.broadcast
+    ),
   signStealthSweepTx: (params: {
     announcement: StealthAnnouncement;
     to: string;
@@ -286,62 +245,64 @@ export const rustCore = {
     gasLimit: number;
     broadcast: boolean;
   }) =>
-    invokeRust<BroadcastTxResult>("sign_stealth_sweep_tx", {
-      announcement: params.announcement,
-      to: params.to,
-      valueWei: params.valueWei,
-      nonce: params.nonce,
-      maxPriorityFeeGwei: params.maxPriorityFeeGwei,
-      maxFeeGwei: params.maxFeeGwei,
-      gasLimit: params.gasLimit,
-      broadcast: params.broadcast,
-    }),
+    callGo<BroadcastTxResult>(
+      "SignStealthSweepTx",
+      params.announcement,
+      params.to,
+      params.valueWei,
+      params.nonce,
+      params.maxPriorityFeeGwei,
+      params.maxFeeGwei,
+      params.gasLimit,
+      params.broadcast
+    ),
   sendStealthPaymentNotice: (
     peerId: string,
     recipientMetaUri: string,
     metadata?: string
   ) =>
-    invokeRust<StealthAnnouncement>("send_stealth_payment_notice", {
+    callGo<StealthAnnouncement>(
+      "SendStealthPaymentNotice",
       peerId,
       recipientMetaUri,
-      metadata: metadata ?? null,
-    }),
+      metadata ?? null
+    ),
   scanOnchainStealthLogs: (
     announcerAddress: string,
     fromBlock: string,
     toBlock: string
   ) =>
-    invokeRust<StealthAnnouncement[]>("scan_onchain_stealth_logs", {
+    callGo<StealthAnnouncement[]>(
+      "ScanOnchainStealthLogs",
       announcerAddress,
       fromBlock,
-      toBlock,
-    }),
-  getStealthMetaAddress: () => invokeRust<string>("get_stealth_meta_address"),
+      toBlock
+    ),
+  getStealthMetaAddress: () => callGo<string>("GetStealthMetaAddress"),
   prepareStealthPayment: (recipientMetaUri: string, metadata?: string) =>
-    invokeRust<StealthAnnouncement>("prepare_stealth_payment", {
+    callGo<StealthAnnouncement>(
+      "PrepareStealthPayment",
       recipientMetaUri,
-      metadata: metadata ?? null,
-    }),
+      metadata ?? null
+    ),
   scanStealthAnnouncements: (announcements: StealthAnnouncement[]) =>
-    invokeRust<StealthAnnouncement[]>("scan_stealth_announcements", {
-      announcements,
-    }),
-  getWeb3PrivacyConfig: () =>
-    invokeRust<Web3PrivacyConfig>("get_web3_privacy_config"),
+    callGo<StealthAnnouncement[]>("ScanStealthAnnouncements", announcements),
+  getWeb3PrivacyConfig: () => callGo<Web3PrivacyConfig>("GetWeb3PrivacyConfig"),
   updateWeb3PrivacyConfig: (config: Web3PrivacyConfig) =>
-    invokeRust<Web3PrivacyConfig>("update_web3_privacy_config", { config }),
+    callGo<Web3PrivacyConfig>("UpdateWeb3PrivacyConfig", config),
   getShieldedBalance: (chainId: number, tokenAddress: string) =>
-    invokeRust<string>("get_shielded_balance", { chainId, tokenAddress }),
+    callGo<string>("GetShieldedBalance", chainId, tokenAddress),
   recordShieldedDeposit: (
     chainId: number,
     tokenAddress: string,
     amountWei: string
   ) =>
-    invokeRust<ShieldedNote>("record_shielded_deposit", {
+    callGo<ShieldedNote>(
+      "RecordShieldedDeposit",
       chainId,
       tokenAddress,
-      amountWei,
-    }),
+      amountWei
+    ),
   prepareShieldedSwap: (params: {
     chainId: number;
     tokenIn: string;
@@ -350,29 +311,40 @@ export const rustCore = {
     minAmountOutWei: string;
     relayerFeeWei: string;
     dexRouter: string;
-  }) => invokeRust<ShieldedDefiSwapIntent>("prepare_shielded_swap", params),
-  listShieldedNotes: () => invokeRust<ShieldedNote[]>("list_shielded_notes"),
-  getShieldedMerkleRoot: () => invokeRust<string>("get_shielded_merkle_root"),
-  proveShieldedNoteInclusion: (leafIndex: number) =>
-    invokeRust<MerkleInclusionProof>("prove_shielded_note_inclusion", {
-      leafIndex,
-    }),
+  }) =>
+    callGo<ShieldedDefiSwapIntent>(
+      "PrepareShieldedSwap",
+      params.chainId,
+      params.tokenIn,
+      params.tokenOut,
+      params.amountInWei,
+      params.minAmountOutWei,
+      params.relayerFeeWei,
+      params.dexRouter
+    ),
+  listShieldedNotes: () => callGo<ShieldedNote[]>("ListShieldedNotes"),
+  getShieldedMerkleRoot: () => callGo<string>("GetShieldedMerkleRoot"),
   encodeShieldedDeposit: (params: {
     poolAddress: string;
     commitment: string;
     tokenAddress: string;
     amountWei: string;
-  }) => invokeRust<ShieldedDepositCalldata>("encode_shielded_deposit", params),
+  }) =>
+    callGo<ShieldedDepositCalldata>(
+      "EncodeShieldedDeposit",
+      params.poolAddress,
+      params.commitment,
+      params.tokenAddress,
+      params.amountWei
+    ),
   verifyAccountStateHelios: (address?: string) =>
-    invokeRust<VerifiedAccountState>("verify_account_state_helios", {
-      address: address ?? null,
-    }),
+    callGo<VerifiedAccountState>("VerifyAccountStateHelios", address ?? null),
   onIncomingMessage: (handler: (msg: StoredMessage) => void) =>
-    listenTauriEvent<StoredMessage>("descord://incoming-message", handler),
+    listenDesktopEvent<StoredMessage>("descord://incoming-message", handler),
   onMessageStatusUpdated: (handler: (msg: StoredMessage) => void) =>
-    listenTauriEvent<StoredMessage>("descord://message-status-updated", handler),
+    listenDesktopEvent<StoredMessage>("descord://message-status-updated", handler),
   onIncomingGroupMessage: (handler: (msg: StoredGroupMessage) => void) =>
-    listenTauriEvent<StoredGroupMessage>("descord://incoming-group-message", handler),
+    listenDesktopEvent<StoredGroupMessage>("descord://incoming-group-message", handler),
   onGroupUpdated: (handler: (group: GroupInfo) => void) =>
-    listenTauriEvent<GroupInfo>("descord://group-updated", handler),
+    listenDesktopEvent<GroupInfo>("descord://group-updated", handler),
 };

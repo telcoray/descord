@@ -49,15 +49,15 @@ export function LoginPage() {
           </h1>
           <p className="mt-1 text-sm text-dc-text-muted">
             {vaultExists
-              ? "Decrypt your on-device Ed25519/X25519 identity and start the Iroh P2P node."
+              ? "Decrypt your on-device Ed25519/X25519 identity and start the go-libp2p P2P node."
               : "Generate a local Argon2id + ChaCha20-Poly1305 vault. Keys never leave this machine."}
           </p>
         </div>
 
         {!isDesktop ? (
           <div className="rounded-lg border border-dc-yellow/40 bg-dc-bg-darkest p-4 text-sm text-dc-text-normal">
-            Descord requires the Tauri v2 desktop host to access the local Rust vault and Iroh P2P transport.
-            Run <code className="rounded bg-dc-bg-primary px-1.5 py-0.5 text-white">cargo run --manifest-path src-tauri/Cargo.toml</code>.
+            Descord requires the Go + Wails desktop host to access the local encrypted vault and go-libp2p transport.
+            Run <code className="rounded bg-dc-bg-primary px-1.5 py-0.5 text-white">go run -tags production .</code> (after building <code className="rounded bg-dc-bg-primary px-1.5 py-0.5 text-white">client/dist</code>).
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -121,8 +121,8 @@ export function LoginPage() {
             >
               {submitting
                 ? vaultExists
-                  ? "Unlocking & Binding Iroh Node..."
-                  : "Creating Vault & Binding Iroh Node..."
+                  ? "Unlocking & Binding libp2p Node..."
+                  : "Creating Vault & Binding libp2p Node..."
                 : vaultExists
                   ? "Unlock Vault"
                   : "Create Local Vault"}

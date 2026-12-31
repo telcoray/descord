@@ -9,3 +9,7 @@ src-tauri/gen
 *.vault
 *.vault.tmp
 
+
+# Go desktop build artifacts
+descord-go.exe
+descord.exe
