@@ -13,3 +13,6 @@ src-tauri/gen
 # Go desktop build artifacts
 descord-go.exe
 descord.exe
+
+# Private identity key of cmd/descord-relay
+relay.key

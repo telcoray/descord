@@ -3,8 +3,10 @@
   Builds the Windows release executable without personal paths in it.
 
 .DESCRIPTION
-  Compilers embed source paths such as C:\Users\<name>\.cargo\... in the binary.
-  This script strips them, then scans the result and fails if any are left.
+  Go embeds source paths in the binary. -trimpath removes most of them, but not the
+  ones of assembly files included by dependencies (C:\Users\<name>\go\pkg\mod\...).
+  This script builds with a module cache outside the user folder, then scans the
+  result and fails if any personal path is left.
 
 .EXAMPLE
   .\scripts\build-release.ps1
@@ -36,23 +38,22 @@ if ($Check) {
     return
 }
 
-$version = (Get-Content "$root\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
-$targetDir = "$root\src-tauri\target\dist"
-$exe = "$targetDir\descord-v$version-windows-x64.exe"
+$outDir = "$root\dist"
+$exe = "$outDir\descord-windows-x64.exe"
 
-$vars = 'CARGO_ENCODED_RUSTFLAGS', 'CFLAGS', 'AWS_LC_SYS_CFLAGS'
+$userCache = (go env GOMODCACHE).Replace('\', '/')
+$proxy = go env GOPROXY
+$vars = 'GOMODCACHE', 'GOCACHE', 'GOPROXY', 'GOFLAGS'
 $saved = @{}
 foreach ($v in $vars) { $saved[$v] = [Environment]::GetEnvironmentVariable($v) }
 
 try {
-    # Rust code. Later flags win, so the repository gets its own label.
-    $env:CARGO_ENCODED_RUSTFLAGS = @(
-        "--remap-path-prefix=$userDir=home"
-        "--remap-path-prefix=$root=descord"
-    ) -join [char]0x1f
-    # C code in dependencies (MSVC only).
-    $env:CFLAGS = "/d1trimfile:$userDir\"
-    $env:AWS_LC_SYS_CFLAGS = $env:CFLAGS
+    $env:GOMODCACHE = "$env:ProgramData\descord-gomod"
+    # Separate build cache: with -trimpath Go would reuse objects that already contain the old paths.
+    $env:GOCACHE = "$env:ProgramData\descord-gocache"
+    # Reuse modules that are already downloaded, then fall back to the usual proxy.
+    $env:GOPROXY = "file:///$userCache/cache/download,$proxy"
+    $env:GOFLAGS = '-modcacherw'
 
     Push-Location "$root\client"
     try {
@@ -64,19 +65,16 @@ try {
         if ($LASTEXITCODE) { throw 'Client build failed' }
     } finally { Pop-Location }
 
-    Push-Location "$root\src-tauri"
+    Push-Location $root
     try {
-        # custom-protocol embeds the client instead of loading it from the dev server.
-        cargo build --release --locked --features tauri/custom-protocol --target-dir $targetDir
+        go build -trimpath -buildvcs=false -tags production -ldflags '-s -w -H windowsgui' -o $exe .
         if ($LASTEXITCODE) { throw 'Desktop build failed' }
     } finally { Pop-Location }
 } finally {
     foreach ($v in $vars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
 }
 
-$built = "$targetDir\release\descord-desktop.exe"
-Assert-NoPersonalPaths $built
-Copy-Item $built $exe -Force
+Assert-NoPersonalPaths $exe
 
 Write-Host ''
 Write-Host "File:    $exe"
