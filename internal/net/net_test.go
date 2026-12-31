@@ -132,3 +132,123 @@ func TestSOCKS5OnionHandshakeWithoutLocalDNS(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLibp2pBackpressure200MessagesAllAcked(t *testing.T) {
+	alice, _ := dcrypto.GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := dcrypto.GenerateLocalIdentity(strPtr("bob"))
+
+	aliceNode, err := BindLibp2pNode(alice.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = aliceNode.Close() }()
+
+	bobNode, err := BindLibp2pNode(bob.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bobNode.Close() }()
+
+	received := 0
+	bobNode.SetHandler(func(pkt *WirePacket) error {
+		if pkt.Sealed != nil {
+			received++
+		}
+		return nil
+	})
+
+	bobEp, _ := bobNode.EndpointString()
+	bobPub := bob.PublicIdentity()
+	cfg := LocalDirectConfig()
+	ctx := context.Background()
+
+	const total = 200
+	for i := 0; i < total; i++ {
+		env, err := dcrypto.SealMessage(alice, &bobPub, dcrypto.SealedPayload{PlainBytes: strPtr("burst")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := aliceNode.SendPacket(ctx, bobEp, &WirePacket{Sealed: env}, cfg); err != nil {
+			t.Fatalf("message %d failed unexpectedly: %v", i, err)
+		}
+	}
+
+	if received != total {
+		t.Fatalf("expected all %d ACKed messages to arrive, got %d", total, received)
+	}
+}
+
+func TestLibp2pPeerRestartKeepsContactReachable(t *testing.T) {
+	alice, _ := dcrypto.GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := dcrypto.GenerateLocalIdentity(strPtr("bob"))
+
+	aliceNode, err := BindLibp2pNode(alice.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = aliceNode.Close() }()
+
+	// Bob starts once, exports his invite endpoint, then completely shuts down.
+	bob1, err := BindLibp2pNode(bob.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldBobEp, err := bob1.EndpointString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = bob1.Close()
+
+	// Bob restarts with the same vault identity seed -> keeps deterministic port & PeerID!
+	bob2, err := BindLibp2pNode(bob.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bob2.Close() }()
+
+	got := make(chan string, 1)
+	bob2.SetHandler(func(pkt *WirePacket) error {
+		unsealed, err := dcrypto.UnsealMessage(bob, pkt.Sealed)
+		if err != nil {
+			return err
+		}
+		got <- *unsealed.Payload.PlainBytes
+		return nil
+	})
+
+	bobPub := bob.PublicIdentity()
+	env, _ := dcrypto.SealMessage(alice, &bobPub, dcrypto.SealedPayload{PlainBytes: strPtr("after restart")})
+	if err := aliceNode.SendPacket(context.Background(), oldBobEp, &WirePacket{Sealed: env}, LocalDirectConfig()); err != nil {
+		t.Fatalf("sending to Bob's pre-restart endpoint failed: %v", err)
+	}
+
+	select {
+	case msg := <-got:
+		if msg != "after restart" {
+			t.Fatalf("unexpected msg: %q", msg)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-restart message")
+	}
+}
+
+func TestLibp2pRejectedPacketReturnsError(t *testing.T) {
+	alice, _ := dcrypto.GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := dcrypto.GenerateLocalIdentity(strPtr("bob"))
+
+	aliceNode, _ := BindLibp2pNode(alice.DeriveTransportKey(), true)
+	defer func() { _ = aliceNode.Close() }()
+	bobNode, _ := BindLibp2pNode(bob.DeriveTransportKey(), true)
+	defer func() { _ = bobNode.Close() }()
+
+	bobNode.SetHandler(func(_ *WirePacket) error {
+		return io.ErrClosedPipe
+	})
+
+	bobEp, _ := bobNode.EndpointString()
+	bobPub := bob.PublicIdentity()
+	env, _ := dcrypto.SealMessage(alice, &bobPub, dcrypto.SealedPayload{PlainBytes: strPtr("will be rejected")})
+	if err := aliceNode.SendPacket(context.Background(), bobEp, &WirePacket{Sealed: env}, LocalDirectConfig()); err == nil {
+		t.Fatal("expected SendPacket to fail when receiver returns AckReject")
+	}
+}

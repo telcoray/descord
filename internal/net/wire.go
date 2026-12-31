@@ -14,7 +14,12 @@ import (
 	dcrypto "github.com/telcoray/descord/internal/crypto"
 )
 
-const MaxFrameBytes = 1024 * 1024
+const (
+	MaxFrameBytes = 1024 * 1024
+	// Application-level delivery confirmation bytes sent after receiver persists/handles a frame.
+	AckOK     byte = 0x06
+	AckReject byte = 0x15
+)
 
 var ErrFrameTooLarge = errors.New("frame exceeds maximum size")
 

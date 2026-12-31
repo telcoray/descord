@@ -4,12 +4,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	dht "github.com/libp2p/go-libp2p-kad-dht"
 	libp2pcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
@@ -49,26 +54,29 @@ func EncodeAddrInfo(info peer.AddrInfo) (string, error) {
 
 func DecodeAddrInfo(endpoint string) (*peer.AddrInfo, error) {
 	if strings.HasPrefix(endpoint, Libp2pEndpointPrefix) {
-		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(endpoint, Libp2pEndpointPrefix))
-		if err != nil {
-			return nil, fmt.Errorf("invalid libp2p endpoint base64: %w", err)
-		}
-		var enc encodedAddrInfo
-		if err := json.Unmarshal(raw, &enc); err != nil {
-			return nil, fmt.Errorf("invalid libp2p endpoint json: %w", err)
-		}
-		pid, err := peer.Decode(enc.ID)
-		if err != nil {
-			return nil, err
-		}
-		addrs := make([]ma.Multiaddr, 0, len(enc.Addrs))
-		for _, s := range enc.Addrs {
-			m, err := ma.NewMultiaddr(s)
-			if err == nil {
-				addrs = append(addrs, m)
+		rawStr := strings.TrimPrefix(endpoint, Libp2pEndpointPrefix)
+		if raw, err := base64.RawURLEncoding.DecodeString(rawStr); err == nil {
+			var enc encodedAddrInfo
+			if err := json.Unmarshal(raw, &enc); err == nil && enc.ID != "" {
+				pid, err := peer.Decode(enc.ID)
+				if err != nil {
+					return nil, err
+				}
+				addrs := make([]ma.Multiaddr, 0, len(enc.Addrs))
+				for _, s := range enc.Addrs {
+					if m, err := ma.NewMultiaddr(s); err == nil {
+						addrs = append(addrs, m)
+					}
+				}
+				return &peer.AddrInfo{ID: pid, Addrs: addrs}, nil
 			}
 		}
-		return &peer.AddrInfo{ID: pid, Addrs: addrs}, nil
+		// Fallback: bare libp2p://<peer-id> resolved via Kademlia DHT FindPeer.
+		pid, err := peer.Decode(rawStr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid libp2p endpoint %q: %w", endpoint, err)
+		}
+		return &peer.AddrInfo{ID: pid}, nil
 	}
 
 	maddr, err := ma.NewMultiaddr(endpoint)
@@ -78,11 +86,26 @@ func DecodeAddrInfo(endpoint string) (*peer.AddrInfo, error) {
 	return peer.AddrInfoFromP2pAddr(maddr)
 }
 
+func deterministicPort(seed [32]byte) uint16 {
+	return 40000 + (binary.BigEndian.Uint16(seed[:2]) % 19999)
+}
+
+// PacketHandler processes an incoming packet synchronously before the node
+// returns AckOK (0x06) to the sender. Returning an error sends AckReject (0x15).
+type PacketHandler func(*WirePacket) error
+
 // Libp2pNode is an Internet-capable QUIC/TCP P2P node backed by go-libp2p
-// with deterministic Ed25519 identity, NAT traversal, hole punching, and relay support.
+// with deterministic Ed25519 identity + port, Kademlia DHT discovery,
+// AutoRelay, HolePunching, and explicit application-level delivery ACKs.
 type Libp2pNode struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
 	host     host.Host
+	kadDHT   *dht.IpfsDHT
 	incoming chan *WirePacket
+
+	handlerMu sync.RWMutex
+	handler   PacketHandler
 }
 
 func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
@@ -92,53 +115,134 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 		return nil, err
 	}
 
-	var opts []libp2p.Option
-	opts = append(opts, libp2p.Identity(priv))
-	if localOnly {
-		opts = append(opts,
-			libp2p.ListenAddrStrings(
-				"/ip4/127.0.0.1/udp/0/quic-v1",
-				"/ip4/127.0.0.1/tcp/0",
-			),
-		)
-	} else {
-		opts = append(opts,
-			libp2p.ListenAddrStrings(
-				"/ip4/0.0.0.0/udp/0/quic-v1",
-				"/ip4/0.0.0.0/tcp/0",
-			),
-			libp2p.NATPortMap(),
-			libp2p.EnableHolePunching(),
-			libp2p.EnableRelay(),
-		)
+	ctx, cancel := context.WithCancel(context.Background())
+	port := deterministicPort(seed)
+
+	newHost := func(usePort uint16) (host.Host, error) {
+		var opts []libp2p.Option
+		opts = append(opts, libp2p.Identity(priv))
+		if localOnly {
+			opts = append(opts,
+				libp2p.ListenAddrStrings(
+					fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", usePort),
+					fmt.Sprintf("/ip4/127.0.0.1/tcp/%d", usePort),
+				),
+			)
+		} else {
+			var relayPeers []peer.AddrInfo
+			for _, m := range dht.DefaultBootstrapPeers {
+				if info, err := peer.AddrInfoFromP2pAddr(m); err == nil {
+					relayPeers = append(relayPeers, *info)
+				}
+			}
+			opts = append(opts,
+				libp2p.ListenAddrStrings(
+					fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", usePort),
+					fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", usePort),
+				),
+				libp2p.NATPortMap(),
+				libp2p.EnableHolePunching(),
+				libp2p.EnableRelay(),
+			)
+			if len(relayPeers) > 0 {
+				opts = append(opts, libp2p.EnableAutoRelayWithStaticRelays(relayPeers))
+			}
+		}
+		return libp2p.New(opts...)
 	}
 
-	h, err := libp2p.New(opts...)
+	h, err := newHost(port)
 	if err != nil {
-		return nil, fmt.Errorf("libp2p host bind failed: %w", err)
+		// Deterministic port may already be bound on this machine; fall back to ephemeral port.
+		h, err = newHost(0)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("libp2p host bind failed: %w", err)
+		}
 	}
 
 	node := &Libp2pNode{
+		ctx:      ctx,
+		cancel:   cancel,
 		host:     h,
-		incoming: make(chan *WirePacket, 128),
+		incoming: make(chan *WirePacket, 256),
 	}
 
-	h.SetStreamHandler(DescordProtocol, func(s network.Stream) {
-		defer func() { _ = s.Close() }()
-		pkt, err := ReadFramedPacket(s)
-		if err != nil {
-			return
+	if !localOnly {
+		if kdht, err := dht.New(h, dht.Mode(dht.ModeAuto)); err == nil {
+			node.kadDHT = kdht
+			go node.bootstrapDHT()
 		}
-		if pkt.CoverChaff != "" {
-			return
-		}
-		select {
-		case node.incoming <- pkt:
-		default:
-		}
-	})
+	}
 
+	h.SetStreamHandler(DescordProtocol, node.handleStream)
 	return node, nil
+}
+
+func (n *Libp2pNode) bootstrapDHT() {
+	var wg sync.WaitGroup
+	for _, maddr := range dht.DefaultBootstrapPeers {
+		info, err := peer.AddrInfoFromP2pAddr(maddr)
+		if err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(pi peer.AddrInfo) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(n.ctx, 8*time.Second)
+			defer cancel()
+			_ = n.host.Connect(cctx, pi)
+		}(*info)
+	}
+	wg.Wait()
+	if n.kadDHT != nil {
+		_ = n.kadDHT.Bootstrap(n.ctx)
+	}
+}
+
+// SetHandler registers a synchronous handler invoked before sending AckOK.
+func (n *Libp2pNode) SetHandler(fn PacketHandler) {
+	n.handlerMu.Lock()
+	n.handler = fn
+	n.handlerMu.Unlock()
+}
+
+func (n *Libp2pNode) handleStream(s network.Stream) {
+	defer func() { _ = s.Close() }()
+	_ = s.SetReadDeadline(time.Now().Add(15 * time.Second))
+
+	pkt, err := ReadFramedPacket(s)
+	if err != nil {
+		_, _ = s.Write([]byte{AckReject})
+		return
+	}
+	if pkt.CoverChaff != "" {
+		_, _ = s.Write([]byte{AckOK})
+		return
+	}
+
+	n.handlerMu.RLock()
+	h := n.handler
+	n.handlerMu.RUnlock()
+
+	if h != nil {
+		if err := h(pkt); err != nil {
+			_, _ = s.Write([]byte{AckReject})
+			return
+		}
+		_, _ = s.Write([]byte{AckOK})
+		return
+	}
+
+	// Blocking delivery with timeout (never silently drop packets!).
+	select {
+	case n.incoming <- pkt:
+		_, _ = s.Write([]byte{AckOK})
+	case <-n.ctx.Done():
+		_, _ = s.Write([]byte{AckReject})
+	case <-time.After(10 * time.Second):
+		_, _ = s.Write([]byte{AckReject})
+	}
 }
 
 func (n *Libp2pNode) PeerID() string {
@@ -157,6 +261,32 @@ func (n *Libp2pNode) Incoming() <-chan *WirePacket {
 	return n.incoming
 }
 
+func (n *Libp2pNode) connectWithDiscovery(ctx context.Context, info *peer.AddrInfo) error {
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if len(info.Addrs) > 0 {
+		if err := n.host.Connect(dialCtx, *info); err == nil {
+			return nil
+		}
+	}
+
+	// Direct dial failed or no multiaddrs provided -> rediscover via Kademlia DHT by PeerID.
+	if n.kadDHT != nil {
+		findCtx, findCancel := context.WithTimeout(ctx, 12*time.Second)
+		defer findCancel()
+		discovered, err := n.kadDHT.FindPeer(findCtx, info.ID)
+		if err == nil && len(discovered.Addrs) > 0 {
+			return n.host.Connect(findCtx, discovered)
+		}
+	}
+
+	if len(info.Addrs) == 0 {
+		return errors.New("no addresses available and DHT lookup failed")
+	}
+	return fmt.Errorf("failed to connect to peer %s", info.ID.String())
+}
+
 func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WirePacket, cfg PrivacyTransportConfig) error {
 	if !IsLibp2pEndpoint(endpoint) {
 		return SendTCPPacket(endpoint, pkt, cfg)
@@ -169,16 +299,19 @@ func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WireP
 		return err
 	}
 
-	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	if err := n.connectWithDiscovery(ctx, info); err != nil {
+		return err
+	}
+
+	streamCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	if err := n.host.Connect(dialCtx, *info); err != nil {
-		return fmt.Errorf("libp2p connect failed: %w", err)
-	}
-	stream, err := n.host.NewStream(dialCtx, info.ID, DescordProtocol)
+	stream, err := n.host.NewStream(streamCtx, info.ID, DescordProtocol)
 	if err != nil {
 		return fmt.Errorf("libp2p open stream failed: %w", err)
 	}
+	defer func() { _ = stream.Close() }()
+
 	if err := WriteFramedPacket(stream, pkt); err != nil {
 		_ = stream.Reset()
 		return err
@@ -187,11 +320,23 @@ func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WireP
 		_ = stream.Reset()
 		return err
 	}
-	_ = stream.Close()
+
+	// Wait for explicit application-level delivery ACK from the receiver.
+	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
+	var ack [1]byte
+	if _, err := io.ReadFull(stream, ack[:]); err != nil {
+		return fmt.Errorf("missing delivery ACK: %w", err)
+	}
+	if ack[0] != AckOK {
+		return fmt.Errorf("peer rejected packet (ack=0x%02x)", ack[0])
+	}
 	return nil
 }
 
 func (n *Libp2pNode) Close() error {
-	close(n.incoming)
+	n.cancel()
+	if n.kadDHT != nil {
+		_ = n.kadDHT.Close()
+	}
 	return n.host.Close()
 }

@@ -163,3 +163,74 @@ func TestSealedSenderAndGroupEpochRevocation(t *testing.T) {
 		t.Fatal("removed member bob must not decrypt new epoch")
 	}
 }
+
+func TestRatchetHandlesOver100SkippedMessagesAndLostFirstMessage(t *testing.T) {
+	alice, _ := GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := GenerateLocalIdentity(strPtr("bob"))
+	bobSpk, _ := GenerateSignedPrekeyPair(bob)
+	bobBundle := bobSpk.ToBundle(bob)
+	alicePub := alice.PublicIdentity()
+
+	var aliceSess, bobSess PeerSessions
+
+	// Alice sends 120 messages while Bob is offline; message #0 is lost on the wire!
+	msgs := make([]*RatchetMessage, 120)
+	for i := range msgs {
+		m, err := aliceSess.Encrypt(alice, &bobBundle, []byte("msg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msgs[i] = m
+	}
+
+	// Bob receives message #119 first (119 skipped messages, well above old 64 limit).
+	pt, err := bobSess.Decrypt(bob, bobSpk, &alicePub, msgs[119])
+	if err != nil || string(pt) != "msg" {
+		t.Fatalf("expected msg #119 to decrypt despite 119 skipped messages: %v", err)
+	}
+
+	// Out-of-order delivery of earlier message #5 must also succeed using skipped keys.
+	pt5, err := bobSess.Decrypt(bob, bobSpk, &alicePub, msgs[5])
+	if err != nil || string(pt5) != "msg" {
+		t.Fatalf("expected out-of-order msg #5 to decrypt: %v", err)
+	}
+
+	// Corrupted message must fail without breaking the session.
+	bad := *msgs[10]
+	bad.Ciphertext = "AAAA"
+	if _, err := bobSess.Decrypt(bob, bobSpk, &alicePub, &bad); err == nil {
+		t.Fatal("expected corrupted message to fail")
+	}
+	pt10, err := bobSess.Decrypt(bob, bobSpk, &alicePub, msgs[10])
+	if err != nil || string(pt10) != "msg" {
+		t.Fatalf("session should remain usable after failed decrypt: %v", err)
+	}
+}
+
+func TestSealedSenderRejectsSpoofedPeerID(t *testing.T) {
+	mallory, _ := GenerateLocalIdentity(strPtr("mallory"))
+	alice, _ := GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := GenerateLocalIdentity(strPtr("bob"))
+	bobPub := bob.PublicIdentity()
+
+	// Construct a valid SealedEnvelope then verify that a spoofed inner sender.peer_id fails.
+	payload := SealedPayload{PlainBytes: strPtr("forged")}
+	env, err := SealMessage(mallory, &bobPub, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Normal unseal returns Mallory's true peer_id, never Alice's.
+	unsealed, err := UnsealMessage(bob, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unsealed.Sender.PeerID == alice.PublicIdentity().PeerID {
+		t.Fatal("sender peer_id must match signing key")
+	}
+	// Direct ValidatePeerID check on spoofed PeerIdentity must fail.
+	fake := mallory.PublicIdentity()
+	fake.PeerID = alice.PublicIdentity().PeerID
+	if err := fake.ValidatePeerID(); err == nil {
+		t.Fatal("expected ValidatePeerID to reject spoofed peer_id")
+	}
+}

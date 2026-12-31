@@ -96,23 +96,11 @@ func (a *App) startP2PAndWorkersLocked(transportSeed [32]byte) error {
 	}
 	a.node = node
 
+	// Register synchronous handler so AckOK is ONLY returned after decrypt & vault persist.
+	node.SetHandler(a.handleIncomingPacket)
+
 	bgCtx, cancel := context.WithCancel(context.Background())
 	a.bgStop = cancel
-
-	// Incoming packet listener
-	go func() {
-		for {
-			select {
-			case <-bgCtx.Done():
-				return
-			case pkt, ok := <-node.Incoming():
-				if !ok || pkt == nil {
-					return
-				}
-				a.handleIncomingPacket(pkt)
-			}
-		}
-	}()
 
 	// Background retry queue + periodic cover-traffic chaff worker
 	go func() {
@@ -134,23 +122,23 @@ func (a *App) startP2PAndWorkersLocked(transportSeed [32]byte) error {
 	return nil
 }
 
-func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) {
+func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.store == nil {
-		return
+		return errors.New("vault is locked")
 	}
 
 	if pkt.Sealed != nil {
 		unsealed, err := dcrypto.UnsealMessage(a.store.Identity(), pkt.Sealed)
 		if err != nil {
-			return
+			return err
 		}
 		senderID := unsealed.Sender.PeerID
 		// Key-pinning check: if contact exists, public keys must match verbatim.
 		if existing, ok := a.store.GetContact(senderID); ok {
 			if !existing.Identity.EqualKeys(unsealed.Sender) {
-				return
+				return dcrypto.ErrInvalidSignature
 			}
 		}
 
@@ -159,64 +147,71 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) {
 		case unsealed.Payload.Ratchet != nil:
 			pt, err := a.store.RatchetDecrypt(&unsealed.Sender, unsealed.Payload.Ratchet)
 			if err != nil {
-				return
+				return err
 			}
 			content = string(pt)
 		case unsealed.Payload.PlainBytes != nil:
 			content = *unsealed.Payload.PlainBytes
 		default:
-			return
+			return errors.New("empty sealed payload")
 		}
 
-		if saved, err := a.store.AppendMessage(senderID, senderID, content, false, storage.DeliverySent); err == nil {
-			a.emit("descord://incoming-message", saved)
+		saved, err := a.store.AppendMessage(senderID, senderID, content, false, storage.DeliverySent)
+		if err != nil {
+			return err
 		}
-		return
+		a.emit("descord://incoming-message", saved)
+		return nil
 	}
 
 	if pkt.GroupEpochShare != nil {
 		contact, ok := a.store.GetContact(pkt.GroupEpochShare.SenderPeerID)
 		if !ok {
-			return
+			return errors.New("unknown group epoch share sender")
 		}
 		newGrp, err := dcrypto.ApplyEpochShare(a.store.Identity(), &contact.Identity, pkt.GroupEpochShare)
 		if err != nil {
-			return
+			return err
 		}
 		if existing, ok := a.store.GetGroup(newGrp.GroupID); ok {
 			// Anti-group-takeover check: only existing active members may rotate epochs.
 			if _, isMember := existing.Members[pkt.GroupEpochShare.SenderPeerID]; !isMember {
-				return
+				return errors.New("sender is not an active member of group")
 			}
 			if existing.Epoch >= newGrp.Epoch {
-				return
+				return nil
 			}
 		}
-		if err := a.store.UpsertGroup(newGrp); err == nil {
-			a.emit("descord://group-updated", newGrp)
+		if err := a.store.UpsertGroup(newGrp); err != nil {
+			return err
 		}
-		return
+		a.emit("descord://group-updated", newGrp)
+		return nil
 	}
 
 	if pkt.GroupMessage != nil {
 		grp, ok := a.store.GetGroup(pkt.GroupMessage.GroupID)
 		if !ok {
-			return
+			return errors.New("unknown group")
 		}
 		pt, err := grp.DecryptGroupMessage(pkt.GroupMessage)
 		if err != nil {
-			return
+			return err
 		}
-		if saved, err := a.store.AppendGroupMessage(
+		saved, err := a.store.AppendGroupMessage(
 			pkt.GroupMessage.GroupID,
 			pkt.GroupMessage.Epoch,
 			pkt.GroupMessage.SenderPeerID,
 			string(pt),
 			false,
-		); err == nil {
-			a.emit("descord://incoming-group-message", saved)
+		)
+		if err != nil {
+			return err
 		}
+		a.emit("descord://incoming-group-message", saved)
+		return nil
 	}
+	return nil
 }
 
 func (a *App) flushPendingOutbound(onlyPeerID string) int {
@@ -274,12 +269,9 @@ func (a *App) flushPendingOutbound(onlyPeerID string) int {
 					}
 				}
 			} else {
-				attempts, _ := a.store.BumpPendingOutboundAttempt(item.ID)
-				if attempts >= 3 && item.MessageID != "" {
-					if updated, err := a.store.UpdateMessageStatus(item.PeerID, item.MessageID, storage.DeliveryFailed); err == nil && updated != nil {
-						a.emit("descord://message-status-updated", *updated)
-					}
-				}
+				// Keep status as Queued while retrying automatically so users are never
+				// misled into manually re-sending duplicate messages.
+				_, _ = a.store.BumpPendingOutboundAttempt(item.ID)
 			}
 		}
 		a.mu.Unlock()

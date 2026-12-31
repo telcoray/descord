@@ -11,7 +11,7 @@ import (
 	"lukechampine.com/blake3"
 )
 
-const MaxSkip = 64
+const MaxSkip = 1000
 
 type PrekeyBundle struct {
 	Identity        PeerIdentity `json:"identity"`
