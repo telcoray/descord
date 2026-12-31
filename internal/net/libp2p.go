@@ -117,7 +117,8 @@ func configuredStaticRelays() []peer.AddrInfo {
 }
 
 // PacketHandler processes an incoming packet synchronously before the node
-// returns AckOK (0x06) to the sender. Returning an error sends AckReject (0x15).
+// returns AckOK to the sender. An error wrapping ErrRejected sends AckReject (final);
+// any other error sends AckRetry, so the sender keeps the packet queued.
 type PacketHandler func(*WirePacket) error
 
 // Libp2pNode is an Internet-capable QUIC/TCP P2P node backed by go-libp2p
@@ -234,7 +235,7 @@ func (n *Libp2pNode) handleStream(s network.Stream) {
 
 	pkt, err := ReadFramedPacket(s)
 	if err != nil {
-		_, _ = s.Write([]byte{AckReject})
+		_, _ = s.Write([]byte{AckRetry})
 		return
 	}
 	if pkt.CoverChaff != "" {
@@ -248,7 +249,11 @@ func (n *Libp2pNode) handleStream(s network.Stream) {
 
 	if h != nil {
 		if err := h(pkt); err != nil {
-			_, _ = s.Write([]byte{AckReject})
+			ack := AckRetry
+			if errors.Is(err, ErrRejected) {
+				ack = AckReject
+			}
+			_, _ = s.Write([]byte{ack})
 			return
 		}
 		_, _ = s.Write([]byte{AckOK})
@@ -260,9 +265,9 @@ func (n *Libp2pNode) handleStream(s network.Stream) {
 	case n.incoming <- pkt:
 		_, _ = s.Write([]byte{AckOK})
 	case <-n.ctx.Done():
-		_, _ = s.Write([]byte{AckReject})
+		_, _ = s.Write([]byte{AckRetry})
 	case <-time.After(10 * time.Second):
-		_, _ = s.Write([]byte{AckReject})
+		_, _ = s.Write([]byte{AckRetry})
 	}
 }
 
@@ -348,10 +353,14 @@ func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WireP
 	if _, err := io.ReadFull(stream, ack[:]); err != nil {
 		return fmt.Errorf("missing delivery ACK: %w", err)
 	}
-	if ack[0] != AckOK {
-		return fmt.Errorf("peer rejected packet (ack=0x%02x)", ack[0])
+	switch ack[0] {
+	case AckOK:
+		return nil
+	case AckReject:
+		return ErrRejected
+	default:
+		return fmt.Errorf("peer could not process the packet (ack=0x%02x)", ack[0])
 	}
-	return nil
 }
 
 func (n *Libp2pNode) Close() error {

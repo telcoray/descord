@@ -148,15 +148,17 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 			return nil
 		}
 
+		// Failures that depend only on the envelope are final (ErrRejected);
+		// storage errors are not, so the sender retries those.
 		unsealed, err := dcrypto.UnsealMessage(a.store.Identity(), pkt.Sealed)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %v", p2pnet.ErrRejected, err)
 		}
 		senderID := unsealed.Sender.PeerID
 		// Key-pinning check: if contact exists, public keys must match verbatim.
 		if existing, ok := a.store.GetContact(senderID); ok {
 			if !existing.Identity.EqualKeys(unsealed.Sender) {
-				return dcrypto.ErrInvalidSignature
+				return fmt.Errorf("%w: %v", p2pnet.ErrRejected, dcrypto.ErrInvalidSignature)
 			}
 		}
 
@@ -165,13 +167,16 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 		case unsealed.Payload.Ratchet != nil:
 			pt, err := a.store.RatchetDecrypt(&unsealed.Sender, unsealed.Payload.Ratchet)
 			if err != nil {
+				if pt == nil { // not decryptable, as opposed to decrypted but not saved
+					return fmt.Errorf("%w: %v", p2pnet.ErrRejected, err)
+				}
 				return err
 			}
 			content = string(pt)
 		case unsealed.Payload.PlainBytes != nil:
 			content = *unsealed.Payload.PlainBytes
 		default:
-			return errors.New("empty sealed payload")
+			return fmt.Errorf("%w: empty sealed payload", p2pnet.ErrRejected)
 		}
 
 		saved, err := a.store.AppendMessage(senderID, senderID, content, false, storage.DeliverySent)
@@ -287,6 +292,14 @@ func (a *App) flushPendingOutbound(onlyPeerID string) int {
 						a.emit("descord://message-status-updated", *updated)
 					}
 				}
+			} else if p2pnet.IsPermanentSendError(err) {
+				// Resending cannot help and would hold back every later message.
+				_ = a.store.RemovePendingOutbound(item.ID)
+				if item.MessageID != "" {
+					if updated, err := a.store.UpdateMessageStatus(item.PeerID, item.MessageID, storage.DeliveryFailed); err == nil && updated != nil {
+						a.emit("descord://message-status-updated", *updated)
+					}
+				}
 			} else {
 				// Keep status as Queued while retrying automatically so users are never
 				// misled into manually re-sending duplicate messages.
@@ -295,7 +308,7 @@ func (a *App) flushPendingOutbound(onlyPeerID string) int {
 		}
 		a.mu.Unlock()
 
-		if err != nil {
+		if err != nil && !p2pnet.IsPermanentSendError(err) {
 			unreachable[item.PeerID] = true
 		}
 	}
@@ -481,14 +494,17 @@ func (a *App) SendP2pMessage(peerID, content string) (storage.StoredMessage, err
 		return storage.StoredMessage{}, errors.New("vault is locked")
 	}
 	status := storage.DeliverySent
-	if sendErr != nil {
+	queue := sendErr != nil && !p2pnet.IsPermanentSendError(sendErr)
+	if queue {
 		status = storage.DeliveryQueued
+	} else if sendErr != nil {
+		status = storage.DeliveryFailed
 	}
 	saved, err := a.store.AppendMessage(peerID, selfID, trimmed, true, status)
 	if err != nil {
 		return storage.StoredMessage{}, err
 	}
-	if sendErr != nil {
+	if queue {
 		rawEnv, _ := json.Marshal(sealed)
 		_, _ = a.store.EnqueueOutbound(saved.ID, peerID, endpoint, string(rawEnv))
 	}

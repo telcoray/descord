@@ -20,6 +20,17 @@ type GroupState struct {
 	MessageCounter uint64                  `json:"message_counter"`
 }
 
+// Clone returns a deep copy that shares no mutable state with g.
+func (g *GroupState) Clone() *GroupState {
+	cp := *g
+	cp.EpochSecret = append([]byte(nil), g.EpochSecret...)
+	cp.Members = make(map[string]PeerIdentity, len(g.Members))
+	for id, m := range g.Members {
+		cp.Members[id] = m
+	}
+	return &cp
+}
+
 type GroupMessage struct {
 	GroupID      string `json:"group_id"`
 	Epoch        uint64 `json:"epoch"`

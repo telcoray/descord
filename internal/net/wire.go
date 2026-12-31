@@ -18,10 +18,21 @@ const (
 	MaxFrameBytes = 1024 * 1024
 	// Application-level delivery confirmation bytes sent after receiver persists/handles a frame.
 	AckOK     byte = 0x06
-	AckReject byte = 0x15
+	AckReject byte = 0x15 // the packet can never be accepted: do not resend it
+	AckRetry  byte = 0x11 // temporary problem on the receiver: resend later
 )
 
-var ErrFrameTooLarge = errors.New("frame exceeds maximum size")
+var (
+	ErrFrameTooLarge = errors.New("frame exceeds maximum size")
+	// ErrRejected marks a packet the receiver can never accept. Handlers wrap it to
+	// answer AckReject, and SendPacket returns it when the peer answered that way.
+	ErrRejected = errors.New("packet rejected by peer")
+)
+
+// IsPermanentSendError reports whether resending the same packet is pointless.
+func IsPermanentSendError(err error) bool {
+	return errors.Is(err, ErrRejected) || errors.Is(err, ErrFrameTooLarge)
+}
 
 type WirePacket struct {
 	Sealed          *dcrypto.SealedEnvelope    `json:"sealed,omitempty"`

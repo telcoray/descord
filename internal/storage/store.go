@@ -363,20 +363,26 @@ func (s *EncryptedStore) RatchetDecrypt(sender *dcrypto.PeerIdentity, msg *dcryp
 	return pt, s.Flush()
 }
 
+// Groups are copied on the way in and out: callers keep using them (e.g. Wails
+// serializes return values) after releasing the lock that guards the store.
+
 func (s *EncryptedStore) UpsertGroup(g *dcrypto.GroupState) error {
-	s.state.Groups[g.GroupID] = g
+	s.state.Groups[g.GroupID] = g.Clone()
 	return s.Flush()
 }
 
 func (s *EncryptedStore) GetGroup(groupID string) (*dcrypto.GroupState, bool) {
 	g, ok := s.state.Groups[groupID]
-	return g, ok
+	if !ok {
+		return nil, false
+	}
+	return g.Clone(), true
 }
 
 func (s *EncryptedStore) ListGroups() []*dcrypto.GroupState {
 	out := make([]*dcrypto.GroupState, 0, len(s.state.Groups))
 	for _, g := range s.state.Groups {
-		out = append(out, g)
+		out = append(out, g.Clone())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].GroupID < out[j].GroupID })
 	return out
