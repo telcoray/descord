@@ -316,10 +316,6 @@ func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WireP
 		_ = stream.Reset()
 		return err
 	}
-	if err := stream.CloseWrite(); err != nil {
-		_ = stream.Reset()
-		return err
-	}
 
 	// Wait for explicit application-level delivery ACK from the receiver.
 	_ = stream.SetReadDeadline(time.Now().Add(15 * time.Second))
