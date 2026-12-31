@@ -94,7 +94,7 @@ $env:DESCORD_RELAY_ADDRS = "/ip4/<PUBLIC_IP>/udp/4001/quic-v1/p2p/<RELAY_ID>"
 
 Separate several relays with commas. Check the address carefully: an invalid one is ignored without a warning.
 
-**3. Wait a few minutes, then exchange new invites.** The relay is added to your invite only after Descord has detected that it is behind a router. An invite copied right after startup does not contain it.
+**3. Exchange new invites.** Descord connects to the relay while unlocking the vault, and includes it in your invite. If the relay does not answer within 5 seconds, Descord starts anyway and keeps trying: once the relay is back, press Refresh before copying your invite. Invites created without the relay do not contain it.
 
 ---
 

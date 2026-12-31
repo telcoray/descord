@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,6 +29,9 @@ import (
 const (
 	DescordProtocol      = protocol.ID("/descord/p2p/1.0.0")
 	Libp2pEndpointPrefix = "libp2p://"
+
+	// How long startup waits for a configured relay, so that the first invite includes it.
+	relayWaitTimeout = 5 * time.Second
 )
 
 type encodedAddrInfo struct {
@@ -116,6 +120,40 @@ func configuredStaticRelays() []peer.AddrInfo {
 	return relays
 }
 
+// relayOptions reserves a slot on the given relays right away. Without forcing private
+// reachability, libp2p contacts relays only after AutoNAT has detected a NAT, which can
+// take minutes. Direct addresses are kept in invites by EndpointString.
+func relayOptions(relays []peer.AddrInfo) []libp2p.Option {
+	if len(relays) == 0 {
+		return nil
+	}
+	return []libp2p.Option{
+		libp2p.EnableAutoRelayWithStaticRelays(relays),
+		libp2p.ForceReachabilityPrivate(),
+	}
+}
+
+func hasRelayAddr(addrs []ma.Multiaddr) bool {
+	for _, a := range addrs {
+		if _, err := a.ValueForProtocol(ma.P_CIRCUIT); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForRelay blocks until the node has a relay address, for at most timeout.
+func (n *Libp2pNode) waitForRelay(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for !hasRelayAddr(n.host.Addrs()) {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
+}
+
 // PacketHandler processes an incoming packet synchronously before the node
 // returns AckOK to the sender. An error wrapping ErrRejected sends AckReject (final);
 // any other error sends AckRetry, so the sender keeps the packet queued.
@@ -144,6 +182,10 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	port := deterministicPort(seed)
+	var relays []peer.AddrInfo
+	if !localOnly {
+		relays = configuredStaticRelays()
+	}
 
 	newHost := func(usePort uint16) (host.Host, error) {
 		var opts []libp2p.Option
@@ -166,9 +208,7 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 				libp2p.EnableHolePunching(),
 				libp2p.EnableRelay(),
 			)
-			if staticRelays := configuredStaticRelays(); len(staticRelays) > 0 {
-				opts = append(opts, libp2p.EnableAutoRelayWithStaticRelays(staticRelays))
-			}
+			opts = append(opts, relayOptions(relays)...)
 		}
 		return libp2p.New(opts...)
 	}
@@ -198,6 +238,10 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 	}
 
 	h.SetStreamHandler(DescordProtocol, node.handleStream)
+	if len(relays) > 0 {
+		// An unreachable relay must not prevent startup: AutoRelay keeps trying.
+		node.waitForRelay(relayWaitTimeout)
+	}
 	return node, nil
 }
 
@@ -276,11 +320,13 @@ func (n *Libp2pNode) PeerID() string {
 }
 
 func (n *Libp2pNode) EndpointString() (string, error) {
-	info := peer.AddrInfo{
-		ID:    n.host.ID(),
-		Addrs: n.host.Addrs(),
+	addrs := n.host.Addrs()
+	// With a relay, libp2p leaves out public direct addresses. Contacts should still
+	// try them first, since they work with a public IP or a mapped port.
+	if h, ok := n.host.(interface{ AllAddrs() []ma.Multiaddr }); ok {
+		addrs = ma.Unique(append(slices.Clone(addrs), h.AllAddrs()...))
 	}
-	return EncodeAddrInfo(info)
+	return EncodeAddrInfo(peer.AddrInfo{ID: n.host.ID(), Addrs: addrs})
 }
 
 func (n *Libp2pNode) Incoming() <-chan *WirePacket {

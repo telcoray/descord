@@ -10,6 +10,7 @@ import (
 	"time"
 
 	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
 	ma "github.com/multiformats/go-multiaddr"
@@ -332,5 +333,107 @@ func TestLibp2pCircuitRelayV2DeliveryWithAllowLimitedConn(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for relayed message")
+	}
+}
+
+func TestInviteContainsRelayAddressRightAfterStartup(t *testing.T) {
+	// AutoRelay only advertises relays with a public address, so the local relay claims one.
+	publicRelayAddr := ma.StringCast("/ip4/1.2.3.4/tcp/4001")
+	relayHost, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.ForceReachabilityPublic(),
+		libp2p.EnableRelayService(),
+		libp2p.AddrsFactory(func(addrs []ma.Multiaddr) []ma.Multiaddr {
+			return append(addrs, publicRelayAddr)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relayHost.Close() }()
+
+	// Set up like BindLibp2pNode, but offline.
+	opts := append([]libp2p.Option{
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.EnableRelay(),
+	}, relayOptions([]peer.AddrInfo{{ID: relayHost.ID(), Addrs: relayHost.Network().ListenAddresses()}})...)
+	bobHost, err := libp2p.New(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob := &Libp2pNode{host: bobHost}
+	defer func() { _ = bobHost.Close() }()
+
+	if !bob.waitForRelay(relayWaitTimeout) {
+		t.Fatalf("no relay address after %v: %v", relayWaitTimeout, bobHost.Addrs())
+	}
+	endpoint, err := bob.EndpointString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := DecodeAddrInfo(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasRelayAddr(info.Addrs) {
+		t.Fatalf("invite has no relay address: %v", info.Addrs)
+	}
+	if _, ok := bobHost.(interface{ AllAddrs() []ma.Multiaddr }); !ok {
+		t.Fatal("libp2p host no longer has AllAddrs: invites would lose direct addresses")
+	}
+}
+
+// relayedHost reports addresses like a libp2p host that uses a relay.
+type relayedHost struct {
+	host.Host
+	advertised, all []ma.Multiaddr
+}
+
+func (h relayedHost) Addrs() []ma.Multiaddr    { return h.advertised }
+func (h relayedHost) AllAddrs() []ma.Multiaddr { return h.all }
+
+func TestInviteKeepsDirectPublicAddressWithRelay(t *testing.T) {
+	id, _ := dcrypto.GenerateLocalIdentity(strPtr("bob"))
+	node, err := BindLibp2pNode(id.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = node.Close() }()
+
+	lan := ma.StringCast("/ip4/192.168.1.5/tcp/40000")
+	public := ma.StringCast("/ip4/5.6.7.8/tcp/40000")
+	relayed := ma.StringCast("/ip4/1.2.3.4/tcp/4001/p2p/" + node.PeerID() + "/p2p-circuit")
+	withRelay := &Libp2pNode{host: relayedHost{
+		Host:       node.host,
+		advertised: []ma.Multiaddr{lan, relayed},
+		all:        []ma.Multiaddr{lan, public},
+	}}
+	endpoint, err := withRelay.EndpointString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := DecodeAddrInfo(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Addrs) != 3 {
+		t.Fatalf("expected LAN, public and relay address once each, got %v", info.Addrs)
+	}
+	for _, want := range []ma.Multiaddr{lan, public, relayed} {
+		if !ma.Contains(info.Addrs, want) {
+			t.Fatalf("invite is missing %v: %v", want, info.Addrs)
+		}
+	}
+}
+
+func TestWaitForRelayGivesUpWithoutRelay(t *testing.T) {
+	id, _ := dcrypto.GenerateLocalIdentity(strPtr("alice"))
+	node, err := BindLibp2pNode(id.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = node.Close() }()
+	if node.waitForRelay(100 * time.Millisecond) {
+		t.Fatal("reported a relay address that does not exist")
 	}
 }
