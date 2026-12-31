@@ -101,6 +101,7 @@ type vaultState struct {
 	Web3Config      web3.Web3PrivacyConfig            `json:"web3_config"`
 	ShieldedLedger  web3.ShieldedPoolLedger           `json:"shielded_ledger"`
 	PendingOutbound []PendingOutboundMessage          `json:"pending_outbound"`
+	SeenEnvelopes   []string                          `json:"seen_envelopes,omitempty"`
 }
 
 type EncryptedStore struct {
@@ -462,4 +463,26 @@ func (s *EncryptedStore) BumpPendingOutboundAttempt(id string) (uint32, error) {
 		}
 	}
 	return 0, nil
+}
+
+const maxSeenEnvelopes = 256
+
+func (s *EncryptedStore) HasSeenEnvelope(hash string) bool {
+	for _, h := range s.state.SeenEnvelopes {
+		if h == hash {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *EncryptedStore) MarkEnvelopeSeen(hash string) error {
+	if s.HasSeenEnvelope(hash) {
+		return nil
+	}
+	s.state.SeenEnvelopes = append(s.state.SeenEnvelopes, hash)
+	if len(s.state.SeenEnvelopes) > maxSeenEnvelopes {
+		s.state.SeenEnvelopes = s.state.SeenEnvelopes[len(s.state.SeenEnvelopes)-maxSeenEnvelopes:]
+	}
+	return s.Flush()
 }

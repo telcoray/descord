@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	ma "github.com/multiformats/go-multiaddr"
+	"lukechampine.com/blake3"
 )
 
 const (
@@ -86,8 +88,32 @@ func DecodeAddrInfo(endpoint string) (*peer.AddrInfo, error) {
 	return peer.AddrInfoFromP2pAddr(maddr)
 }
 
+// deterministicPort derives a stable listen port from a domain-separated BLAKE3 hash
+// of the transport seed so zero bits of the Ed25519 private key are exposed.
 func deterministicPort(seed [32]byte) uint16 {
-	return 40000 + (binary.BigEndian.Uint16(seed[:2]) % 19999)
+	var derived [32]byte
+	blake3.DeriveKey(derived[:], "descord-libp2p-port-v1", seed[:])
+	return 40000 + (binary.BigEndian.Uint16(derived[:2]) % 19999)
+}
+
+func configuredStaticRelays() []peer.AddrInfo {
+	raw := strings.TrimSpace(os.Getenv("DESCORD_RELAY_ADDRS"))
+	if raw == "" {
+		return nil
+	}
+	var relays []peer.AddrInfo
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if m, err := ma.NewMultiaddr(part); err == nil {
+			if info, err := peer.AddrInfoFromP2pAddr(m); err == nil {
+				relays = append(relays, *info)
+			}
+		}
+	}
+	return relays
 }
 
 // PacketHandler processes an incoming packet synchronously before the node
@@ -127,14 +153,9 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 					fmt.Sprintf("/ip4/127.0.0.1/udp/%d/quic-v1", usePort),
 					fmt.Sprintf("/ip4/127.0.0.1/tcp/%d", usePort),
 				),
+				libp2p.EnableRelay(),
 			)
 		} else {
-			var relayPeers []peer.AddrInfo
-			for _, m := range dht.DefaultBootstrapPeers {
-				if info, err := peer.AddrInfoFromP2pAddr(m); err == nil {
-					relayPeers = append(relayPeers, *info)
-				}
-			}
 			opts = append(opts,
 				libp2p.ListenAddrStrings(
 					fmt.Sprintf("/ip4/0.0.0.0/udp/%d/quic-v1", usePort),
@@ -144,8 +165,8 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 				libp2p.EnableHolePunching(),
 				libp2p.EnableRelay(),
 			)
-			if len(relayPeers) > 0 {
-				opts = append(opts, libp2p.EnableAutoRelayWithStaticRelays(relayPeers))
+			if staticRelays := configuredStaticRelays(); len(staticRelays) > 0 {
+				opts = append(opts, libp2p.EnableAutoRelayWithStaticRelays(staticRelays))
 			}
 		}
 		return libp2p.New(opts...)
@@ -303,7 +324,11 @@ func (n *Libp2pNode) SendPacket(ctx context.Context, endpoint string, pkt *WireP
 		return err
 	}
 
-	streamCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	// Allow opening streams over circuit-relay-v2 (limited) connections as well as direct links.
+	streamCtx, cancel := context.WithTimeout(
+		network.WithAllowLimitedConn(ctx, string(DescordProtocol)),
+		15*time.Second,
+	)
 	defer cancel()
 
 	stream, err := n.host.NewStream(streamCtx, info.ID, DescordProtocol)

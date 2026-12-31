@@ -2,11 +2,16 @@ package p2pnet
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	libp2p "github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/p2p/protocol/circuitv2/client"
+	ma "github.com/multiformats/go-multiaddr"
 	dcrypto "github.com/telcoray/descord/internal/crypto"
 )
 
@@ -250,5 +255,81 @@ func TestLibp2pRejectedPacketReturnsError(t *testing.T) {
 	env, _ := dcrypto.SealMessage(alice, &bobPub, dcrypto.SealedPayload{PlainBytes: strPtr("will be rejected")})
 	if err := aliceNode.SendPacket(context.Background(), bobEp, &WirePacket{Sealed: env}, LocalDirectConfig()); err == nil {
 		t.Fatal("expected SendPacket to fail when receiver returns AckReject")
+	}
+}
+
+func TestLibp2pCircuitRelayV2DeliveryWithAllowLimitedConn(t *testing.T) {
+	// 1. Start a dedicated circuit-relay-v2 node.
+	relayHost, err := libp2p.New(
+		libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"),
+		libp2p.ForceReachabilityPublic(),
+		libp2p.EnableRelayService(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relayHost.Close() }()
+
+	relayInfo := peer.AddrInfo{ID: relayHost.ID(), Addrs: relayHost.Addrs()}
+
+	alice, _ := dcrypto.GenerateLocalIdentity(strPtr("alice"))
+	bob, _ := dcrypto.GenerateLocalIdentity(strPtr("bob"))
+	aliceNode, err := BindLibp2pNode(alice.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = aliceNode.Close() }()
+	bobNode, err := BindLibp2pNode(bob.DeriveTransportKey(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = bobNode.Close() }()
+
+	ctx := context.Background()
+	// Connect both Alice and Bob to the relay, and reserve a circuit slot for Bob.
+	if err := bobNode.host.Connect(ctx, relayInfo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Reserve(ctx, bobNode.host, relayInfo); err != nil {
+		t.Fatalf("relay reservation failed: %v", err)
+	}
+	if err := aliceNode.host.Connect(ctx, relayInfo); err != nil {
+		t.Fatal(err)
+	}
+
+	got := make(chan string, 1)
+	bobNode.SetHandler(func(pkt *WirePacket) error {
+		unsealed, err := dcrypto.UnsealMessage(bob, pkt.Sealed)
+		if err != nil {
+			return err
+		}
+		got <- *unsealed.Payload.PlainBytes
+		return nil
+	})
+
+	// Build a relay-ONLY multiaddr (no direct Bob IP/port!) to prove WithAllowLimitedConn works.
+	relayCircuitAddr, err := ma.NewMultiaddr(fmt.Sprintf(
+		"%s/p2p/%s/p2p-circuit/p2p/%s",
+		relayHost.Addrs()[0].String(),
+		relayHost.ID().String(),
+		bobNode.host.ID().String(),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bobPub := bob.PublicIdentity()
+	env, _ := dcrypto.SealMessage(alice, &bobPub, dcrypto.SealedPayload{PlainBytes: strPtr("via circuit relay")})
+	if err := aliceNode.SendPacket(ctx, relayCircuitAddr.String(), &WirePacket{Sealed: env}, LocalDirectConfig()); err != nil {
+		t.Fatalf("relayed SendPacket failed: %v", err)
+	}
+
+	select {
+	case msg := <-got:
+		if msg != "via circuit relay" {
+			t.Fatalf("unexpected relayed msg: %q", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for relayed message")
 	}
 }

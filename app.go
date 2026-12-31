@@ -19,6 +19,7 @@ import (
 	"github.com/telcoray/descord/internal/storage"
 	"github.com/telcoray/descord/internal/web3"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
+	"lukechampine.com/blake3"
 )
 
 type BroadcastTxResult struct {
@@ -122,6 +123,16 @@ func (a *App) startP2PAndWorkersLocked(transportSeed [32]byte) error {
 	return nil
 }
 
+func envelopeFingerprint(env *dcrypto.SealedEnvelope) string {
+	h := blake3.New(32, nil)
+	_, _ = h.Write([]byte("descord-env-id-v1"))
+	_, _ = h.Write([]byte(env.RecipientPeerID))
+	_, _ = h.Write([]byte(env.EphemeralPubKey))
+	_, _ = h.Write([]byte(env.Nonce))
+	_, _ = h.Write([]byte(env.Ciphertext))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -130,6 +141,13 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 	}
 
 	if pkt.Sealed != nil {
+		envHash := envelopeFingerprint(pkt.Sealed)
+		// If a previous AckOK was lost on the wire and the sender retries the exact
+		// same SealedEnvelope, acknowledge it cleanly without duplicating chat history.
+		if a.store.HasSeenEnvelope(envHash) {
+			return nil
+		}
+
 		unsealed, err := dcrypto.UnsealMessage(a.store.Identity(), pkt.Sealed)
 		if err != nil {
 			return err
@@ -160,6 +178,7 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 		if err != nil {
 			return err
 		}
+		_ = a.store.MarkEnvelopeSeen(envHash)
 		a.emit("descord://incoming-message", saved)
 		return nil
 	}
