@@ -8,7 +8,7 @@ function RootRouter() {
   if (initializing) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-dc-bg-darkest text-sm text-dc-text-muted">
-        Initializing local Rust vault...
+        Initializing local vault...
       </div>
     );
   }

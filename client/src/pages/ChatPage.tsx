@@ -215,7 +215,7 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
               Encrypted P2P chat with {peerLabel}
             </h2>
             <p className="mt-1 text-xs text-dc-text-muted">
-              Messages are end-to-end encrypted with Sealed Sender and sent directly over Iroh QUIC. Use{" "}
+              Messages are end-to-end encrypted with Sealed Sender and sent peer-to-peer over libp2p. Use{" "}
               <strong className="text-white">Pay Privately</strong> above to send an unlinkable stealth payment notice.
             </p>
           </div>

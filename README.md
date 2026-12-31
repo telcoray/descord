@@ -8,7 +8,7 @@ An extreme-privacy, peer-to-peer encrypted communication and private Web3 deskto
 - **Encrypted Group Channels** — Epoch-based group encryption with member-only epoch rotation and revoked-member isolation.
 - **Private Web3 & DeFi** — Decoupled primary EOA vs **ERC-5564** stealth keys, `go-ethereum` **EIP-1559** signing, HTTPS/Tor Private Mempool broadcast, stealth sweep signing, local UTXO shielded simulator, and EIP-1186 MPT verification.
 
-> **Status:** under active development, with no external security audit. The [v0.1.x releases](https://github.com/telcoray/descord/releases) are the earlier Rust version, kept on the [`archive/rust`](https://github.com/telcoray/descord/tree/archive/rust) branch. They cannot chat with this version, and their vaults cannot be opened by it. There is no release of the Go version yet: build it from source as described below.
+> **Status:** under active development, with no external security audit. Starting with v0.1.2, [releases](https://github.com/telcoray/descord/releases) are built from this Go version. v0.1.0 and v0.1.1 are the earlier Rust version, kept on the [`archive/rust`](https://github.com/telcoray/descord/tree/archive/rust) branch. They cannot chat with this version, and their vaults cannot be opened by it. Connections between different networks are still being tested.
 
 ---
 

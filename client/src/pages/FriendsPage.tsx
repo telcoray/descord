@@ -107,7 +107,7 @@ export function FriendsPage({
                 <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
                   <div className="font-bold text-white">3. Chat or create a group</div>
                   <p className="mt-1 text-dc-text-muted">
-                    Messages travel directly over encrypted Iroh QUIC with zero central servers.
+                    Messages travel peer-to-peer, end-to-end encrypted. No central server can read them.
                   </p>
                 </div>
               </div>
@@ -226,8 +226,8 @@ export function FriendsPage({
                           {name}
                         </div>
                         <div className="truncate text-xs text-dc-text-muted">
-                          {c.endpoint?.startsWith("iroh://")
-                            ? "Direct Internet P2P (Iroh)"
+                          {c.endpoint?.startsWith("libp2p://")
+                            ? "Internet P2P (libp2p)"
                             : c.endpoint || "Verified local contact"}
                         </div>
                       </div>

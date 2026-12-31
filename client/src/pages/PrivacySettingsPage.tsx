@@ -143,19 +143,19 @@ export function PrivacySettingsPage() {
       id: "fast",
       title: "Fast P2P",
       badge: "Lowest Latency",
-      desc: "Direct encrypted Iroh QUIC with zero artificial delay. Best for everyday chats without a local Tor daemon.",
+      desc: "Encrypted libp2p with zero artificial delay. Best for everyday chats without a local Tor daemon.",
     },
     {
       id: "balanced",
       title: "Balanced Privacy",
       badge: "Recommended",
-      desc: "Iroh E2EE + Sealed Sender + timing jitter + cover traffic, with typing/read receipts disabled.",
+      desc: "E2EE + Sealed Sender + timing jitter + cover traffic, with typing/read receipts disabled.",
     },
     {
       id: "max_tor",
       title: "Maximum Privacy (Tor)",
       badge: "Requires Tor",
-      desc: "Routes RPC, Private Mempool, and TCP/.onion endpoints via local Tor SOCKS5 (127.0.0.1:9050). Note: iroh:// QUIC uses direct/relay UDP, not Tor SOCKS5.",
+      desc: "Routes RPC, Private Mempool, and TCP/.onion endpoints via local Tor SOCKS5 (127.0.0.1:9050). Note: chat over libp2p uses direct or relayed connections, not Tor.",
     },
   ];
 
@@ -255,7 +255,7 @@ export function PrivacySettingsPage() {
                 <div className="space-y-4 border-t border-dc-border-subtle pt-4">
                   <ToggleRow
                     label="Route TCP P2P over Tor SOCKS5"
-                    description="Uses your local Tor / Arti proxy for non-Iroh endpoints (.onion / TCP)."
+                    description="Uses your local Tor / Arti proxy for .onion / TCP endpoints, not for libp2p chat."
                     checked={privacy.tor_enabled}
                     onChange={(v) => setPrivacy({ ...privacy, tor_enabled: v })}
                   />

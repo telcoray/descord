@@ -351,7 +351,7 @@ export function WalletDeFiPage() {
                     Send ETH Privately
                   </h2>
                   <p className="text-xs text-dc-text-muted mt-0.5">
-                    Signed locally in Rust and sent through a Private Mempool over Tor so your IP and transaction stay protected.
+                    Signed on this device and sent through a Private Mempool over Tor so your IP and transaction stay protected.
                   </p>
                 </div>
 
