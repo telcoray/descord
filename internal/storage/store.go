@@ -21,10 +21,20 @@ var (
 type MessageDeliveryStatus string
 
 const (
-	DeliveryQueued MessageDeliveryStatus = "queued"
-	DeliverySent   MessageDeliveryStatus = "sent"
-	DeliveryFailed MessageDeliveryStatus = "failed"
+	DeliverySending MessageDeliveryStatus = "sending" // queued, first attempt not finished
+	DeliveryQueued  MessageDeliveryStatus = "queued"
+	DeliverySent    MessageDeliveryStatus = "sent"
+	DeliveryFailed  MessageDeliveryStatus = "failed"
 )
+
+// Limits on what people who are not contacts can store in the vault.
+const (
+	maxRequests           = 50
+	maxMessagesPerRequest = 50
+)
+
+// ErrRequestLimit is temporary: accepting or deleting requests makes room again.
+var ErrRequestLimit = errors.New("too many message requests")
 
 type StoredContact struct {
 	Identity     dcrypto.PeerIdentity  `json:"identity"`
@@ -102,6 +112,8 @@ type vaultState struct {
 	ShieldedLedger  web3.ShieldedPoolLedger           `json:"shielded_ledger"`
 	PendingOutbound []PendingOutboundMessage          `json:"pending_outbound"`
 	SeenEnvelopes   []string                          `json:"seen_envelopes,omitempty"`
+	// People who wrote to us but are not contacts yet.
+	Requests map[string]StoredContact `json:"requests,omitempty"`
 }
 
 type EncryptedStore struct {
@@ -274,6 +286,7 @@ func (s *EncryptedStore) UpsertContact(id dcrypto.PeerIdentity, endpoint *string
 		AddedAt:      time.Now().UTC(),
 	}
 	s.state.Contacts[id.PeerID] = c
+	delete(s.state.Requests, id.PeerID)
 	return c, s.Flush()
 }
 
@@ -282,9 +295,11 @@ func (s *EncryptedStore) GetContact(peerID string) (StoredContact, bool) {
 	return c, ok
 }
 
-func (s *EncryptedStore) ListContacts() []StoredContact {
-	out := make([]StoredContact, 0, len(s.state.Contacts))
-	for _, c := range s.state.Contacts {
+func (s *EncryptedStore) ListContacts() []StoredContact { return sortedContacts(s.state.Contacts) }
+
+func sortedContacts(contacts map[string]StoredContact) []StoredContact {
+	out := make([]StoredContact, 0, len(contacts))
+	for _, c := range contacts {
 		out = append(out, c)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].AddedAt.Before(out[j].AddedAt) })
@@ -303,6 +318,95 @@ func (s *EncryptedStore) AppendMessage(peerID, senderPeerID, content string, out
 	}
 	s.state.Messages[peerID] = append(s.state.Messages[peerID], msg)
 	return msg, s.Flush()
+}
+
+// AppendOutgoing stores a message and queues it for delivery in a single write, so a
+// crash cannot leave a message that is shown but never sent.
+func (s *EncryptedStore) AppendOutgoing(peerID, content, endpoint, sealedJSON string) (StoredMessage, error) {
+	now := time.Now().UTC()
+	msg := StoredMessage{
+		ID:             uuid.NewString(),
+		PeerID:         peerID,
+		SenderPeerID:   s.PublicIdentity().PeerID,
+		Content:        content,
+		Timestamp:      now,
+		Outgoing:       true,
+		DeliveryStatus: DeliverySending,
+	}
+	s.state.Messages[peerID] = append(s.state.Messages[peerID], msg)
+	s.state.PendingOutbound = append(s.state.PendingOutbound, PendingOutboundMessage{
+		ID:                 uuid.NewString(),
+		MessageID:          msg.ID,
+		PeerID:             peerID,
+		Endpoint:           endpoint,
+		SealedEnvelopeJSON: sealedJSON,
+		CreatedAt:          now,
+	})
+	return msg, s.Flush()
+}
+
+// NextPendingOutbound returns the oldest queued message for a contact.
+func (s *EncryptedStore) NextPendingOutbound(peerID string) (PendingOutboundMessage, bool) {
+	for _, item := range s.state.PendingOutbound {
+		if item.PeerID == peerID {
+			return item, true
+		}
+	}
+	return PendingOutboundMessage{}, false
+}
+
+func (s *EncryptedStore) HasMessageFrom(peerID string) bool {
+	for _, m := range s.state.Messages[peerID] {
+		if !m.Outgoing {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckRequestLimits tells whether a message from a non-contact can be stored.
+func (s *EncryptedStore) CheckRequestLimits(peerID string) error {
+	_, exists := s.state.Requests[peerID]
+	if (!exists && len(s.state.Requests) >= maxRequests) ||
+		len(s.state.Messages[peerID]) >= maxMessagesPerRequest {
+		return ErrRequestLimit
+	}
+	return nil
+}
+
+// SaveRequest records someone who is not a contact. The ticket may be nil: the request
+// can then be read, but not answered until their invite code is added.
+func (s *EncryptedStore) SaveRequest(id dcrypto.PeerIdentity, ticket *dcrypto.ContactTicket) error {
+	req, exists := s.state.Requests[id.PeerID]
+	if !exists {
+		req = StoredContact{AddedAt: time.Now().UTC()}
+	}
+	req.Identity = id
+	if ticket != nil {
+		req.Endpoint = ticket.Endpoint
+		req.PrekeyBundle = ticket.PrekeyBundle
+	}
+	if s.state.Requests == nil {
+		s.state.Requests = make(map[string]StoredContact)
+	}
+	s.state.Requests[id.PeerID] = req
+	return s.Flush()
+}
+
+func (s *EncryptedStore) GetRequest(peerID string) (StoredContact, bool) {
+	r, ok := s.state.Requests[peerID]
+	return r, ok
+}
+
+func (s *EncryptedStore) ListRequests() []StoredContact { return sortedContacts(s.state.Requests) }
+
+func (s *EncryptedStore) DeleteRequest(peerID string) error {
+	if _, ok := s.state.Requests[peerID]; !ok {
+		return nil
+	}
+	delete(s.state.Requests, peerID)
+	delete(s.state.Messages, peerID)
+	return s.Flush()
 }
 
 func (s *EncryptedStore) UpdateMessageStatus(peerID, messageID string, status MessageDeliveryStatus) (*StoredMessage, error) {

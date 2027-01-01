@@ -36,6 +36,9 @@ type App struct {
 	store  *storage.EncryptedStore
 	node   *p2pnet.Libp2pNode
 	bgStop context.CancelFunc
+
+	deliveries  map[string]*delivery            // running delivery workers, by contact
+	groupQueues map[string][]*p2pnet.WirePacket // group packets to send, by contact
 }
 
 func NewApp() *App {
@@ -99,9 +102,12 @@ func (a *App) startP2PAndWorkersLocked(transportSeed [32]byte) error {
 
 	// Register synchronous handler so AckOK is ONLY returned after decrypt & vault persist.
 	node.SetHandler(a.handleIncomingPacket)
+	node.SetPeerConnectedHandler(a.onPeerConnected)
 
 	bgCtx, cancel := context.WithCancel(context.Background())
 	a.bgStop = cancel
+	go a.connectToContacts(bgCtx)
+	go a.deliverAllPending()
 
 	// Background retry queue + periodic cover-traffic chaff worker
 	go func() {
@@ -114,8 +120,8 @@ func (a *App) startP2PAndWorkersLocked(transportSeed [32]byte) error {
 				return
 			case <-ticker.C:
 				tick++
-				a.flushPendingOutbound("")
-				a.maybeSendCoverChaff(tick)
+				a.deliverAllPending()
+				go a.maybeSendCoverChaff(tick)
 			}
 		}
 	}()
@@ -156,10 +162,13 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 		}
 		senderID := unsealed.Sender.PeerID
 		// Key-pinning check: if contact exists, public keys must match verbatim.
-		if existing, ok := a.store.GetContact(senderID); ok {
+		existing, isContact := a.store.GetContact(senderID)
+		if isContact {
 			if !existing.Identity.EqualKeys(unsealed.Sender) {
 				return fmt.Errorf("%w: %v", p2pnet.ErrRejected, dcrypto.ErrInvalidSignature)
 			}
+		} else if err := a.store.CheckRequestLimits(senderID); err != nil {
+			return err
 		}
 
 		var content string
@@ -179,6 +188,11 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 			return fmt.Errorf("%w: empty sealed payload", p2pnet.ErrRejected)
 		}
 
+		if !isContact {
+			if err := a.store.SaveRequest(unsealed.Sender, unsealed.Ticket); err != nil {
+				return err
+			}
+		}
 		saved, err := a.store.AppendMessage(senderID, senderID, content, false, storage.DeliverySent)
 		if err != nil {
 			return err
@@ -236,83 +250,6 @@ func (a *App) handleIncomingPacket(pkt *p2pnet.WirePacket) error {
 		return nil
 	}
 	return nil
-}
-
-func (a *App) flushPendingOutbound(onlyPeerID string) int {
-	a.mu.Lock()
-	if a.store == nil || a.node == nil {
-		a.mu.Unlock()
-		return 0
-	}
-	cfg := toTransportConfig(a.store.PrivacySettings())
-	node := a.node
-	allPending := a.store.ListPendingOutbound()
-	pending := make([]storage.PendingOutboundMessage, 0, len(allPending))
-	for _, item := range allPending {
-		if onlyPeerID != "" && item.PeerID != onlyPeerID {
-			continue
-		}
-		if c, ok := a.store.GetContact(item.PeerID); ok && c.Endpoint != nil {
-			item.Endpoint = *c.Endpoint
-		}
-		pending = append(pending, item)
-	}
-	a.mu.Unlock()
-
-	unreachable := make(map[string]bool)
-	delivered := 0
-
-	for _, item := range pending {
-		if unreachable[item.PeerID] {
-			continue
-		}
-		var env dcrypto.SealedEnvelope
-		if err := json.Unmarshal([]byte(item.SealedEnvelopeJSON), &env); err != nil {
-			a.mu.Lock()
-			if a.store != nil {
-				_ = a.store.RemovePendingOutbound(item.ID)
-				if item.MessageID != "" {
-					if updated, err := a.store.UpdateMessageStatus(item.PeerID, item.MessageID, storage.DeliveryFailed); err == nil && updated != nil {
-						a.emit("descord://message-status-updated", *updated)
-					}
-				}
-			}
-			a.mu.Unlock()
-			continue
-		}
-
-		err := node.SendPacket(context.Background(), item.Endpoint, &p2pnet.WirePacket{Sealed: &env}, cfg)
-		a.mu.Lock()
-		if a.store != nil {
-			if err == nil {
-				delivered++
-				_ = a.store.RemovePendingOutbound(item.ID)
-				if item.MessageID != "" {
-					if updated, err := a.store.UpdateMessageStatus(item.PeerID, item.MessageID, storage.DeliverySent); err == nil && updated != nil {
-						a.emit("descord://message-status-updated", *updated)
-					}
-				}
-			} else if p2pnet.IsPermanentSendError(err) {
-				// Resending cannot help and would hold back every later message.
-				_ = a.store.RemovePendingOutbound(item.ID)
-				if item.MessageID != "" {
-					if updated, err := a.store.UpdateMessageStatus(item.PeerID, item.MessageID, storage.DeliveryFailed); err == nil && updated != nil {
-						a.emit("descord://message-status-updated", *updated)
-					}
-				}
-			} else {
-				// Keep status as Queued while retrying automatically so users are never
-				// misled into manually re-sending duplicate messages.
-				_, _ = a.store.BumpPendingOutboundAttempt(item.ID)
-			}
-		}
-		a.mu.Unlock()
-
-		if err != nil && !p2pnet.IsPermanentSendError(err) {
-			unreachable[item.PeerID] = true
-		}
-	}
-	return delivered
 }
 
 func (a *App) maybeSendCoverChaff(tick uint64) {
@@ -401,6 +338,10 @@ func (a *App) ExportContactTicket() (dcrypto.ContactTicket, error) {
 	if a.store == nil {
 		return dcrypto.ContactTicket{}, errors.New("vault is locked")
 	}
+	return a.contactTicketLocked(), nil
+}
+
+func (a *App) contactTicketLocked() dcrypto.ContactTicket {
 	var epPtr *string
 	if a.node != nil {
 		if ep, err := a.node.EndpointString(); err == nil {
@@ -408,7 +349,58 @@ func (a *App) ExportContactTicket() (dcrypto.ContactTicket, error) {
 		}
 	}
 	bundle := a.store.SignedPrekeyBundle()
-	return a.store.Identity().CreateContactTicket(epPtr, &bundle), nil
+	return a.store.Identity().CreateContactTicket(epPtr, &bundle)
+}
+
+// ExportInviteCode returns the contact ticket as a compact "descord2:" code.
+func (a *App) ExportInviteCode() (string, error) {
+	ticket, err := a.ExportContactTicket()
+	if err != nil {
+		return "", err
+	}
+	return p2pnet.EncodeInvite(&ticket)
+}
+
+// ImportInviteCode adds a contact from a "descord2:" or "descord1:" code, or ticket JSON.
+func (a *App) ImportInviteCode(code string) (storage.StoredContact, error) {
+	ticket, err := p2pnet.DecodeInvite(code)
+	if err != nil {
+		return storage.StoredContact{}, err
+	}
+	return a.ImportContactTicket(*ticket)
+}
+
+// ListMessageRequests returns people who wrote to us but are not contacts yet.
+func (a *App) ListMessageRequests() ([]storage.StoredContact, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.store == nil {
+		return nil, errors.New("vault is locked")
+	}
+	return a.store.ListRequests(), nil
+}
+
+func (a *App) AcceptMessageRequest(peerID string) (storage.StoredContact, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.store == nil {
+		return storage.StoredContact{}, errors.New("vault is locked")
+	}
+	req, ok := a.store.GetRequest(peerID)
+	if !ok {
+		return storage.StoredContact{}, errors.New("message request not found")
+	}
+	return a.store.UpsertContact(req.Identity, req.Endpoint, req.PrekeyBundle)
+}
+
+// DeleteMessageRequest removes a request together with its messages.
+func (a *App) DeleteMessageRequest(peerID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.store == nil {
+		return errors.New("vault is locked")
+	}
+	return a.store.DeleteRequest(peerID)
 }
 
 func (a *App) ImportContactTicket(ticket dcrypto.ContactTicket) (storage.StoredContact, error) {
@@ -420,7 +412,14 @@ func (a *App) ImportContactTicket(ticket dcrypto.ContactTicket) (storage.StoredC
 	if a.store == nil {
 		return storage.StoredContact{}, errors.New("vault is locked")
 	}
-	return a.store.UpsertContact(ticket.Identity, ticket.Endpoint, ticket.PrekeyBundle)
+	if ticket.Identity.EqualKeys(a.store.PublicIdentity()) {
+		return storage.StoredContact{}, errors.New("this is your own invite code")
+	}
+	contact, err := a.store.UpsertContact(ticket.Identity, ticket.Endpoint, ticket.PrekeyBundle)
+	if err == nil {
+		go a.deliverPending(ticket.Identity.PeerID, true) // the address may be new
+	}
+	return contact, err
 }
 
 func (a *App) ListContacts() ([]storage.StoredContact, error) {
@@ -439,84 +438,6 @@ func (a *App) GetMessages(peerID string) ([]storage.StoredMessage, error) {
 		return nil, errors.New("vault is locked")
 	}
 	return a.store.GetMessages(peerID), nil
-}
-
-func (a *App) SendP2pMessage(peerID, content string) (storage.StoredMessage, error) {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return storage.StoredMessage{}, errors.New("message cannot be empty")
-	}
-
-	a.mu.Lock()
-	if a.store == nil || a.node == nil {
-		a.mu.Unlock()
-		return storage.StoredMessage{}, errors.New("vault is locked")
-	}
-	contact, ok := a.store.GetContact(peerID)
-	if !ok {
-		a.mu.Unlock()
-		return storage.StoredMessage{}, errors.New("unknown contact peer_id")
-	}
-	if contact.Endpoint == nil || *contact.Endpoint == "" {
-		a.mu.Unlock()
-		return storage.StoredMessage{}, errors.New("contact has no P2P endpoint")
-	}
-
-	var payload dcrypto.SealedPayload
-	rm, err := a.store.RatchetEncrypt(peerID, []byte(trimmed))
-	if err != nil {
-		a.mu.Unlock()
-		return storage.StoredMessage{}, err
-	}
-	if rm != nil {
-		payload.Ratchet = rm
-	} else {
-		t := trimmed
-		payload.PlainBytes = &t
-	}
-
-	sealed, err := dcrypto.SealMessage(a.store.Identity(), &contact.Identity, payload)
-	if err != nil {
-		a.mu.Unlock()
-		return storage.StoredMessage{}, err
-	}
-	cfg := toTransportConfig(a.store.PrivacySettings())
-	endpoint := *contact.Endpoint
-	selfID := a.store.PublicIdentity().PeerID
-	node := a.node
-	a.mu.Unlock()
-
-	sendErr := node.SendPacket(context.Background(), endpoint, &p2pnet.WirePacket{Sealed: sealed}, cfg)
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.store == nil {
-		return storage.StoredMessage{}, errors.New("vault is locked")
-	}
-	status := storage.DeliverySent
-	queue := sendErr != nil && !p2pnet.IsPermanentSendError(sendErr)
-	if queue {
-		status = storage.DeliveryQueued
-	} else if sendErr != nil {
-		status = storage.DeliveryFailed
-	}
-	saved, err := a.store.AppendMessage(peerID, selfID, trimmed, true, status)
-	if err != nil {
-		return storage.StoredMessage{}, err
-	}
-	if queue {
-		rawEnv, _ := json.Marshal(sealed)
-		_, _ = a.store.EnqueueOutbound(saved.ID, peerID, endpoint, string(rawEnv))
-	}
-	return saved, nil
-}
-
-func (a *App) RetryQueuedMessages(peerID *string) (int, error) {
-	pid := ""
-	if peerID != nil {
-		pid = *peerID
-	}
-	return a.flushPendingOutbound(pid), nil
 }
 
 func (a *App) GetPrivacySettings() (storage.StoredPrivacySettings, error) {
@@ -560,10 +481,6 @@ func (a *App) ListGroups() ([]*dcrypto.GroupState, error) {
 }
 
 func (a *App) AddGroupMember(groupID, peerID string) (*dcrypto.GroupState, error) {
-	type target struct {
-		ep  string
-		env *dcrypto.EncryptedEnvelope
-	}
 	a.mu.Lock()
 	if a.store == nil || a.node == nil {
 		a.mu.Unlock()
@@ -588,27 +505,14 @@ func (a *App) AddGroupMember(groupID, peerID string) (*dcrypto.GroupState, error
 		a.mu.Unlock()
 		return nil, err
 	}
-	var targets []target
 	for _, d := range deliveries {
-		if c, ok := a.store.GetContact(d.PeerID); ok && c.Endpoint != nil {
-			targets = append(targets, target{ep: *c.Endpoint, env: d.Envelope})
-		}
+		a.queueGroupPacketLocked(d.PeerID, &p2pnet.WirePacket{GroupEpochShare: d.Envelope})
 	}
-	cfg := toTransportConfig(a.store.PrivacySettings())
-	node := a.node
 	a.mu.Unlock()
-
-	for _, t := range targets {
-		_ = node.SendPacket(context.Background(), t.ep, &p2pnet.WirePacket{GroupEpochShare: t.env}, cfg)
-	}
 	return grp, nil
 }
 
 func (a *App) RemoveGroupMember(groupID, peerID string) (*dcrypto.GroupState, error) {
-	type target struct {
-		ep  string
-		env *dcrypto.EncryptedEnvelope
-	}
 	a.mu.Lock()
 	if a.store == nil || a.node == nil {
 		a.mu.Unlock()
@@ -632,19 +536,10 @@ func (a *App) RemoveGroupMember(groupID, peerID string) (*dcrypto.GroupState, er
 		a.mu.Unlock()
 		return nil, err
 	}
-	var targets []target
 	for _, d := range deliveries {
-		if c, ok := a.store.GetContact(d.PeerID); ok && c.Endpoint != nil {
-			targets = append(targets, target{ep: *c.Endpoint, env: d.Envelope})
-		}
+		a.queueGroupPacketLocked(d.PeerID, &p2pnet.WirePacket{GroupEpochShare: d.Envelope})
 	}
-	cfg := toTransportConfig(a.store.PrivacySettings())
-	node := a.node
 	a.mu.Unlock()
-
-	for _, t := range targets {
-		_ = node.SendPacket(context.Background(), t.ep, &p2pnet.WirePacket{GroupEpochShare: t.env}, cfg)
-	}
 	return grp, nil
 }
 
@@ -683,28 +578,12 @@ func (a *App) SendGroupMessage(groupID, content string) (storage.StoredGroupMess
 		return storage.StoredGroupMessage{}, err
 	}
 	selfID := a.store.PublicIdentity().PeerID
-	var endpoints []string
 	for memberID := range grp.Members {
-		if memberID == selfID {
-			continue
-		}
-		if c, ok := a.store.GetContact(memberID); ok && c.Endpoint != nil {
-			endpoints = append(endpoints, *c.Endpoint)
+		if memberID != selfID {
+			a.queueGroupPacketLocked(memberID, &p2pnet.WirePacket{GroupMessage: gmsg})
 		}
 	}
-	cfg := toTransportConfig(a.store.PrivacySettings())
-	node := a.node
-	a.mu.Unlock()
-
-	for _, ep := range endpoints {
-		_ = node.SendPacket(context.Background(), ep, &p2pnet.WirePacket{GroupMessage: gmsg}, cfg)
-	}
-
-	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.store == nil {
-		return storage.StoredGroupMessage{}, errors.New("vault is locked")
-	}
 	return a.store.AppendGroupMessage(groupID, gmsg.Epoch, selfID, trimmed, true)
 }
 

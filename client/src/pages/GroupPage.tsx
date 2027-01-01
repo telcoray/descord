@@ -74,7 +74,7 @@ export function GroupPage({ group, onGroupUpdated }: GroupPageProps) {
       setMessages((prev) =>
         prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
       );
-      setDraft("");
+      setDraft((current) => (current.trim() === text ? "" : current));
     } catch (err) {
       setError(String(err));
     } finally {
@@ -267,7 +267,6 @@ export function GroupPage({ group, onGroupUpdated }: GroupPageProps) {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder={`Message #${group.name} (E2EE Epoch ${group.epoch})`}
-            disabled={busy}
             className="flex-1 bg-transparent text-sm text-white placeholder:text-[#C5D0DC] outline-none"
           />
           <button

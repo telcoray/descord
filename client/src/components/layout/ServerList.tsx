@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from "react";
 import type { GroupInfo } from "../../lib/tauri";
+import { UnreadBadge } from "./UnreadBadge";
 
 interface ServerListProps {
   groups: GroupInfo[];
+  unread: Record<string, number>;
   activeGroupId: string | null;
   isHomeActive: boolean;
   onHomeClick: () => void;
@@ -12,6 +14,7 @@ interface ServerListProps {
 
 export function ServerList({
   groups,
+  unread,
   activeGroupId,
   isHomeActive,
   onHomeClick,
@@ -67,13 +70,16 @@ export function ServerList({
                 type="button"
                 title={`${g.name} (Epoch ${g.epoch})`}
                 onClick={() => onSelectGroup(g.group_id)}
-                className={`flex h-12 w-12 items-center justify-center rounded-2xl text-xs font-bold transition-all cursor-pointer ${
+                className={`relative flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-2xl text-xs font-bold transition-all cursor-pointer ${
                   active
                     ? "bg-dc-brand text-white ring-2 ring-white/40"
                     : "bg-dc-bg-sidebar text-dc-text-normal hover:bg-dc-brand/70 hover:text-white"
                 }`}
               >
                 {initials}
+                <span className="absolute -right-1 -top-1">
+                  <UnreadBadge count={unread[g.group_id] ?? 0} />
+                </span>
               </button>
             );
           })}

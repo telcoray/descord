@@ -16,3 +16,6 @@ descord.exe
 
 # Private identity key of cmd/descord-relay
 relay.key
+
+# Temporary copy made while building; the original is in build/windows
+/icon_windows_amd64.syso

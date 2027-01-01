@@ -67,9 +67,15 @@ try {
 
     Push-Location $root
     try {
+        # Go links .syso files found next to main.go. The icon is kept elsewhere because
+        # "wails build" adds its own copy, and two of them do not link.
+        Copy-Item build\windows\icon_windows_amd64.syso .
         go build -trimpath -buildvcs=false -tags production -ldflags '-s -w -H windowsgui' -o $exe .
         if ($LASTEXITCODE) { throw 'Desktop build failed' }
-    } finally { Pop-Location }
+    } finally {
+        Remove-Item icon_windows_amd64.syso -ErrorAction SilentlyContinue
+        Pop-Location
+    }
 } finally {
     foreach ($v in $vars) { [Environment]::SetEnvironmentVariable($v, $saved[$v]) }
 }

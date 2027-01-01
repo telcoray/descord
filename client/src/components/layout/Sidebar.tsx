@@ -1,5 +1,6 @@
 import { useAuth } from "../../context/AuthContext";
 import type { StoredContact } from "../../lib/tauri";
+import { UnreadBadge } from "./UnreadBadge";
 
 export type NavView = "friends" | "chat" | "wallet" | "privacy" | "group";
 
@@ -7,13 +8,41 @@ interface SidebarProps {
   activeView: NavView;
   activeChatId: string | null;
   contacts: StoredContact[];
+  requests: StoredContact[];
+  unread: Record<string, number>;
   onNavigate: (view: NavView, chatId?: string) => void;
+}
+
+function PersonButton({
+  person,
+  unread,
+  className,
+  onClick,
+}: {
+  person: StoredContact;
+  unread: number;
+  className: string;
+  onClick: () => void;
+}) {
+  const label =
+    person.identity.display_name || person.identity.peer_id.slice(0, 12);
+  return (
+    <button type="button" onClick={onClick} className={className}>
+      <span className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-dc-brand text-xs font-bold text-white">
+        {label[0].toUpperCase()}
+      </span>
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+      <UnreadBadge count={unread} />
+    </button>
+  );
 }
 
 export function Sidebar({
   activeView,
   activeChatId,
   contacts,
+  requests,
+  unread,
   onNavigate,
 }: SidebarProps) {
   const { identity, lockSession } = useAuth();
@@ -60,6 +89,27 @@ export function Sidebar({
         </button>
       </div>
 
+      {requests.length > 0 && (
+        <>
+          <div className="px-4 pt-3 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-dc-yellow">
+            Message Requests ({requests.length})
+          </div>
+          <div className="max-h-40 flex-shrink-0 overflow-y-auto px-2.5 space-y-1">
+            {requests.map((r) => (
+              <PersonButton
+                key={r.identity.peer_id}
+                person={r}
+                unread={unread[r.identity.peer_id] ?? 0}
+                className={navBtnClass(
+                  activeView === "chat" && activeChatId === r.identity.peer_id
+                )}
+                onClick={() => onNavigate("chat", r.identity.peer_id)}
+              />
+            ))}
+          </div>
+        </>
+      )}
+
       <div className="px-4 pt-3 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-dc-text-muted">
         Direct Messages ({contacts.length})
       </div>
@@ -70,25 +120,17 @@ export function Sidebar({
             Import a Contact Ticket to start an E2EE chat.
           </p>
         ) : (
-          contacts.map((c) => {
-            const label =
-              c.identity.display_name || c.identity.peer_id.slice(0, 12);
-            const active =
-              activeView === "chat" && activeChatId === c.identity.peer_id;
-            return (
-              <button
-                key={c.identity.peer_id}
-                type="button"
-                onClick={() => onNavigate("chat", c.identity.peer_id)}
-                className={navBtnClass(active)}
-              >
-                <span className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-full bg-dc-brand text-xs font-bold text-white">
-                  {label[0].toUpperCase()}
-                </span>
-                <span className="truncate">{label}</span>
-              </button>
-            );
-          })
+          contacts.map((c) => (
+            <PersonButton
+              key={c.identity.peer_id}
+              person={c}
+              unread={unread[c.identity.peer_id] ?? 0}
+              className={navBtnClass(
+                activeView === "chat" && activeChatId === c.identity.peer_id
+              )}
+              onClick={() => onNavigate("chat", c.identity.peer_id)}
+            />
+          ))
         )}
       </div>
 

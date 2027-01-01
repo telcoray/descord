@@ -16,7 +16,7 @@ func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:     "Descord — Private P2P & Web3 (Go)",
+		Title:     "Descord",
 		Width:     1200,
 		Height:    800,
 		MinWidth:  900,

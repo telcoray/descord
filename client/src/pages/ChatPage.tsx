@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   rustCore,
+  type MessageDeliveryStatus,
   type StealthAnnouncement,
   type StoredContact,
   type StoredMessage,
@@ -9,6 +10,9 @@ import {
 interface ChatPageProps {
   peerId: string;
   contact: StoredContact | null;
+  /** Set when this person wrote to us but is not a contact yet. */
+  request?: StoredContact | null;
+  onRequestHandled?: (accepted: boolean) => void;
 }
 
 const STEALTH_NOTICE_PREFIX = "[ERC-5564 Stealth Payment Notice]";
@@ -31,10 +35,15 @@ function parseStealthNotice(content: string): StealthAnnouncement | null {
   };
 }
 
-export function ChatPage({ peerId, contact }: ChatPageProps) {
+export function ChatPage({
+  peerId,
+  contact,
+  request = null,
+  onRequestHandled,
+}: ChatPageProps) {
   const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [requestBusy, setRequestBusy] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,7 +54,8 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
   const [payBusy, setPayBusy] = useState(false);
 
   const endRef = useRef<HTMLDivElement>(null);
-  const peerLabel = contact?.identity.display_name || peerId.slice(0, 12);
+  const peerLabel =
+    (contact ?? request)?.identity.display_name || peerId.slice(0, 12);
 
   useEffect(() => {
     setError(null);
@@ -63,8 +73,11 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
     });
     const unlistenStatus = rustCore.onMessageStatusUpdated((updated) => {
       if (updated.peer_id !== peerId) return;
+      // The update can arrive before the reply to sendP2pMessage.
       setMessages((prev) =>
-        prev.map((m) => (m.id === updated.id ? updated : m))
+        prev.some((m) => m.id === updated.id)
+          ? prev.map((m) => (m.id === updated.id ? updated : m))
+          : [...prev, updated]
       );
     });
     return () => {
@@ -94,19 +107,32 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text) return;
     setError(null);
-    setSending(true);
+    setDraft("");
     try {
       const saved = await rustCore.sendP2pMessage(peerId, text);
       setMessages((prev) =>
         prev.some((m) => m.id === saved.id) ? prev : [...prev, saved]
       );
-      setDraft("");
+    } catch (err) {
+      setError(String(err));
+      setDraft((current) => current || text);
+    }
+  };
+
+  const handleRequest = async (accept: boolean) => {
+    if (requestBusy) return;
+    setError(null);
+    setRequestBusy(true);
+    try {
+      if (accept) await rustCore.acceptMessageRequest(peerId);
+      else await rustCore.deleteMessageRequest(peerId);
+      onRequestHandled?.(accept);
     } catch (err) {
       setError(String(err));
     } finally {
-      setSending(false);
+      setRequestBusy(false);
     }
   };
 
@@ -146,13 +172,15 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPayOpen((v) => !v)}
-            className="rounded-lg bg-dc-green px-3 py-1 text-xs font-semibold text-white hover:bg-dc-green-hover cursor-pointer"
-          >
-            {payOpen ? "Close Payment" : "Pay Privately"}
-          </button>
+          {!request && (
+            <button
+              type="button"
+              onClick={() => setPayOpen((v) => !v)}
+              className="rounded-lg bg-dc-green px-3 py-1 text-xs font-semibold text-white hover:bg-dc-green-hover cursor-pointer"
+            >
+              {payOpen ? "Close Payment" : "Pay Privately"}
+            </button>
+          )}
           <span className="rounded bg-dc-brand/25 px-2.5 py-1 text-xs font-semibold text-white">
             E2EE P2P
           </span>
@@ -261,7 +289,39 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
         <div ref={endRef} />
       </div>
 
+      {request && (
+        <div className="flex-shrink-0 border-t border-dc-border-subtle bg-dc-bg-sidebar px-5 py-4">
+          <h2 className="text-sm font-bold text-white">
+            {peerLabel} is not in your contacts
+          </h2>
+          <p className="mt-1 text-xs text-dc-text-muted">
+            Anyone can choose any name: accept only if you know who this is.
+            {!request.endpoint &&
+              " Their version of Descord did not send an address, so to reply you also need their invite code."}
+          </p>
+          <div className="mt-3 flex gap-2">
+            <button
+              type="button"
+              disabled={requestBusy}
+              onClick={() => handleRequest(true)}
+              className="rounded-lg bg-dc-brand px-4 py-2 text-xs font-semibold text-white hover:bg-dc-brand-hover disabled:opacity-40 cursor-pointer"
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              disabled={requestBusy}
+              onClick={() => handleRequest(false)}
+              className="rounded-lg bg-dc-bg-darkest px-4 py-2 text-xs font-semibold text-dc-text-normal hover:bg-dc-bg-hover disabled:opacity-40 cursor-pointer"
+            >
+              Delete messages
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Composer */}
+      {!request && (
       <form onSubmit={handleSend} className="flex-shrink-0 px-5 pb-4 pt-2">
         <div className="flex items-center gap-2 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3.5 py-2">
           <input
@@ -269,18 +329,18 @@ export function ChatPage({ peerId, contact }: ChatPageProps) {
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder={`Message @${peerLabel} (E2EE)`}
-            disabled={sending}
             className="flex-1 bg-transparent text-sm text-white placeholder:text-dc-text-faint outline-none"
           />
           <button
             type="submit"
-            disabled={!draft.trim() || sending}
+            disabled={!draft.trim()}
             className="rounded-lg bg-dc-brand px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-dc-brand-hover disabled:opacity-40 cursor-pointer"
           >
-            {sending ? "Sending..." : "Send"}
+            Send
           </button>
         </div>
       </form>
+      )}
     </div>
   );
 }
@@ -290,7 +350,7 @@ function DeliveryBadge({
   retrying,
   onRetry,
 }: {
-  status: "queued" | "sent" | "failed";
+  status: MessageDeliveryStatus;
   retrying: boolean;
   onRetry: () => void;
 }) {
@@ -298,6 +358,13 @@ function DeliveryBadge({
     return (
       <span className="rounded bg-green-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-green-200">
         Sent
+      </span>
+    );
+  }
+  if (status === "sending") {
+    return (
+      <span className="rounded bg-dc-bg-hover px-1.5 py-0.5 text-[10px] font-semibold text-dc-text-muted">
+        Sending...
       </span>
     );
   }

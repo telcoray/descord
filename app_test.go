@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	dcrypto "github.com/telcoray/descord/internal/crypto"
 	p2pnet "github.com/telcoray/descord/internal/net"
@@ -116,9 +117,46 @@ func addContact(t *testing.T, app, contact *App) string {
 	return ticket.Identity.PeerID
 }
 
+// waitFor fails the test unless cond becomes true within a few seconds.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for: %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// waitIdle waits until every message was attempted and no delivery worker is running.
+func waitIdle(t *testing.T, app *App) {
+	t.Helper()
+	waitFor(t, "delivery workers to finish", func() bool {
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		for _, item := range app.store.ListPendingOutbound() {
+			for _, m := range app.store.GetMessages(item.PeerID) {
+				if m.DeliveryStatus == storage.DeliverySending {
+					return false // its worker may not have started yet
+				}
+			}
+		}
+		return len(app.deliveries) == 0 && len(app.groupQueues) == 0
+	})
+}
+
+func send(t *testing.T, app *App, peerID, text string) {
+	t.Helper()
+	if _, err := app.SendP2pMessage(peerID, text); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func assertStatuses(t *testing.T, app *App, peerID string, want ...storage.MessageDeliveryStatus) {
 	t.Helper()
-	msgs := app.store.GetMessages(peerID)
+	waitIdle(t, app)
+	msgs, _ := app.GetMessages(peerID)
 	if len(msgs) != len(want) {
 		t.Fatalf("expected %d messages, got %d", len(want), len(msgs))
 	}
@@ -136,11 +174,10 @@ func TestRejectedMessageDoesNotBlockQueue(t *testing.T) {
 	// Temporary failures keep both messages queued, in order.
 	bob.node.SetHandler(func(*p2pnet.WirePacket) error { return errors.New("disk full") })
 	for _, text := range []string{"undecryptable", "good"} {
-		if _, err := alice.SendP2pMessage(bobID, text); err != nil {
-			t.Fatal(err)
-		}
+		send(t, alice, bobID, text)
 	}
-	if n := alice.flushPendingOutbound(""); n != 0 {
+	waitIdle(t, alice)
+	if n := alice.deliverPending(bobID, false); n != 0 {
 		t.Fatalf("expected nothing delivered, got %d", n)
 	}
 	assertStatuses(t, alice, bobID, storage.DeliveryQueued, storage.DeliveryQueued)
@@ -153,7 +190,7 @@ func TestRejectedMessageDoesNotBlockQueue(t *testing.T) {
 		}
 		return bob.handleIncomingPacket(pkt)
 	})
-	if n := alice.flushPendingOutbound(""); n != 1 {
+	if n := alice.deliverPending(bobID, false); n != 1 {
 		t.Fatalf("expected the second message to be delivered, got %d", n)
 	}
 	assertStatuses(t, alice, bobID, storage.DeliveryFailed, storage.DeliverySent)
@@ -168,9 +205,7 @@ func TestDirectSendRejectedIsFailedNotQueued(t *testing.T) {
 	bob.node.SetHandler(func(*p2pnet.WirePacket) error {
 		return fmt.Errorf("%w: test", p2pnet.ErrRejected)
 	})
-	if _, err := alice.SendP2pMessage(bobID, "hi"); err != nil {
-		t.Fatal(err)
-	}
+	send(t, alice, bobID, "hi")
 	assertStatuses(t, alice, bobID, storage.DeliveryFailed)
 	if left := alice.store.ListPendingOutbound(); len(left) != 0 {
 		t.Fatalf("expected an empty queue, got %d items", len(left))
@@ -219,6 +254,7 @@ func TestGroupsCanBeSerializedWhileMembersChange(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+	waitIdle(t, alice)
 
 	// Changing a returned group must not change the stored one.
 	groups, _ := alice.ListGroups()

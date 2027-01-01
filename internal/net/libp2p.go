@@ -22,7 +22,9 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	"github.com/libp2p/go-libp2p/p2p/net/swarm"
 	ma "github.com/multiformats/go-multiaddr"
+	manet "github.com/multiformats/go-multiaddr/net"
 	"lukechampine.com/blake3"
 )
 
@@ -171,6 +173,7 @@ type Libp2pNode struct {
 
 	handlerMu sync.RWMutex
 	handler   PacketHandler
+	connected func(transportID string)
 }
 
 func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
@@ -238,6 +241,7 @@ func BindLibp2pNode(seed [32]byte, localOnly bool) (*Libp2pNode, error) {
 	}
 
 	h.SetStreamHandler(DescordProtocol, node.handleStream)
+	h.Network().Notify(&network.NotifyBundle{ConnectedF: node.notifyConnected})
 	if len(relays) > 0 {
 		// An unreachable relay must not prevent startup: AutoRelay keeps trying.
 		node.waitForRelay(relayWaitTimeout)
@@ -271,6 +275,44 @@ func (n *Libp2pNode) SetHandler(fn PacketHandler) {
 	n.handlerMu.Lock()
 	n.handler = fn
 	n.handlerMu.Unlock()
+}
+
+// SetPeerConnectedHandler registers a function called, on its own goroutine, whenever a
+// connection to any libp2p peer opens.
+func (n *Libp2pNode) SetPeerConnectedHandler(fn func(transportID string)) {
+	n.handlerMu.Lock()
+	n.connected = fn
+	n.handlerMu.Unlock()
+}
+
+func (n *Libp2pNode) notifyConnected(_ network.Network, c network.Conn) {
+	n.handlerMu.RLock()
+	fn := n.connected
+	n.handlerMu.RUnlock()
+	if fn != nil {
+		go fn(c.RemotePeer().String())
+	}
+}
+
+// EndpointPeerID returns the libp2p peer ID of an endpoint, or "" for other endpoints.
+func EndpointPeerID(endpoint string) string {
+	if !IsLibp2pEndpoint(endpoint) {
+		return ""
+	}
+	info, err := DecodeAddrInfo(endpoint)
+	if err != nil {
+		return ""
+	}
+	return info.ID.String()
+}
+
+// Connect opens a connection to a libp2p endpoint without sending anything.
+func (n *Libp2pNode) Connect(ctx context.Context, endpoint string) error {
+	info, err := DecodeAddrInfo(endpoint)
+	if err != nil {
+		return err
+	}
+	return n.connectWithDiscovery(ctx, info)
 }
 
 func (n *Libp2pNode) handleStream(s network.Stream) {
@@ -326,6 +368,10 @@ func (n *Libp2pNode) EndpointString() (string, error) {
 	if h, ok := n.host.(interface{ AllAddrs() []ma.Multiaddr }); ok {
 		addrs = ma.Unique(append(slices.Clone(addrs), h.AllAddrs()...))
 	}
+	// Loopback addresses only work on this computer and make invites longer.
+	if remote := slices.DeleteFunc(slices.Clone(addrs), manet.IsIPLoopback); len(remote) > 0 {
+		addrs = remote
+	}
 	return EncodeAddrInfo(peer.AddrInfo{ID: n.host.ID(), Addrs: addrs})
 }
 
@@ -336,6 +382,12 @@ func (n *Libp2pNode) Incoming() <-chan *WirePacket {
 func (n *Libp2pNode) connectWithDiscovery(ctx context.Context, info *peer.AddrInfo) error {
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+
+	// libp2p waits longer after every failed dial, up to 5 minutes, and refuses to dial
+	// meanwhile. Callers already space out their attempts.
+	if sw, ok := n.host.Network().(interface{ Backoff() *swarm.DialBackoff }); ok {
+		sw.Backoff().Clear(info.ID)
+	}
 
 	if len(info.Addrs) > 0 {
 		if err := n.host.Connect(dialCtx, *info); err == nil {

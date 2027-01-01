@@ -4,7 +4,6 @@ import {
   type ContactTicket,
   type StoredContact,
 } from "../lib/tauri";
-import { decodeInviteCode, encodeInviteCode } from "../lib/format";
 
 interface FriendsPageProps {
   contacts: StoredContact[];
@@ -28,9 +27,8 @@ export function FriendsPage({
 
   const loadTicket = async () => {
     try {
-      const exported = await rustCore.exportContactTicket();
-      setTicket(exported);
-      setInviteCode(encodeInviteCode(exported));
+      setInviteCode(await rustCore.exportInviteCode());
+      setTicket(await rustCore.exportContactTicket());
     } catch (err) {
       setError(String(err));
     }
@@ -56,17 +54,14 @@ export function FriendsPage({
 
     setBusy(true);
     try {
-      const parsed = decodeInviteCode(raw);
-      const added = await rustCore.importContactTicket(parsed);
+      const added = await rustCore.importInviteCode(raw);
       await onContactsChanged();
       setImportInput("");
       setStatus(
         `Added ${added.identity.display_name || added.identity.peer_id.slice(0, 12)}. You can now start an encrypted chat.`
       );
     } catch (err) {
-      setError(
-        `Could not verify invite code. Make sure you pasted the full descord1:... code or ticket JSON. (${String(err)})`
-      );
+      setError(`Could not add this contact: ${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -95,7 +90,7 @@ export function FriendsPage({
                 <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
                   <div className="font-bold text-white">1. Copy your invite code</div>
                   <p className="mt-1 text-dc-text-muted">
-                    Send your single-line <code className="text-white">descord1:</code> code to a friend over any channel.
+                    Send your <code className="text-white">descord2:</code> code to a friend over any channel.
                   </p>
                 </div>
                 <div className="rounded-lg bg-dc-bg-darkest/80 p-3">
@@ -155,7 +150,7 @@ export function FriendsPage({
             </div>
 
             <div className="rounded-lg bg-dc-bg-darkest px-3.5 py-2.5 font-mono text-xs text-dc-text-normal break-all select-all">
-              {inviteCode ? `${inviteCode.slice(0, 96)}...` : "Generating invite code..."}
+              {inviteCode || "Generating invite code..."}
             </div>
 
             <div>
@@ -181,7 +176,7 @@ export function FriendsPage({
                 Add a Contact
               </h2>
               <p className="text-xs text-dc-text-muted mt-0.5">
-                Paste a friend&apos;s <code className="text-white">descord1:...</code> invite code (raw JSON tickets also work).
+                Paste a friend&apos;s <code className="text-white">descord2:...</code> invite code. Older <code className="text-white">descord1:</code> codes also work.
               </p>
             </div>
             <form onSubmit={handleImport} className="flex flex-col sm:flex-row gap-2.5">
@@ -189,7 +184,7 @@ export function FriendsPage({
                 type="text"
                 value={importInput}
                 onChange={(e) => setImportInput(e.target.value)}
-                placeholder="Paste descord1:... invite code here"
+                placeholder="Paste descord2:... invite code here"
                 className="flex-1 rounded-lg border border-dc-border-subtle bg-dc-bg-input px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-dc-text-faint outline-none focus:border-dc-brand"
               />
               <button

@@ -21,6 +21,9 @@ type innerSealedContent struct {
 	Sender    PeerIdentity  `json:"sender"`
 	Payload   SealedPayload `json:"payload"`
 	Signature string        `json:"signature"`
+	// Ticket lets a recipient who does not know the sender yet reply. It is signed on
+	// its own, and versions before v0.1.3 ignore it.
+	Ticket *ContactTicket `json:"ticket,omitempty"`
 }
 
 // SealedEnvelope hides the sender's identity completely from relays and wire observers.
@@ -35,6 +38,7 @@ type SealedEnvelope struct {
 type UnsealedMessage struct {
 	Sender  PeerIdentity
 	Payload SealedPayload
+	Ticket  *ContactTicket // verified, and belongs to Sender; may be nil
 }
 
 func deriveSealedKey(shared []byte, recipientPeerID, ephB64 string) []byte {
@@ -46,6 +50,11 @@ func deriveSealedKey(shared []byte, recipientPeerID, ephB64 string) []byte {
 }
 
 func SealMessage(sender *LocalIdentity, recipient *PeerIdentity, payload SealedPayload) (*SealedEnvelope, error) {
+	return SealMessageWithTicket(sender, recipient, payload, nil)
+}
+
+// SealMessageWithTicket also includes the sender's contact ticket, when not nil.
+func SealMessageWithTicket(sender *LocalIdentity, recipient *PeerIdentity, payload SealedPayload, ticket *ContactTicket) (*SealedEnvelope, error) {
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -54,6 +63,7 @@ func SealMessage(sender *LocalIdentity, recipient *PeerIdentity, payload SealedP
 		Sender:    sender.PublicIdentity(),
 		Payload:   payload,
 		Signature: sender.Sign(payloadBytes),
+		Ticket:    ticket,
 	}
 	innerBytes, err := json.Marshal(inner)
 	if err != nil {
@@ -154,8 +164,13 @@ func UnsealMessage(recipient *LocalIdentity, env *SealedEnvelope) (*UnsealedMess
 		return nil, err
 	}
 
+	ticket := inner.Ticket
+	if ticket != nil && (!ticket.Identity.EqualKeys(inner.Sender) || ticket.Verify() != nil) {
+		ticket = nil
+	}
 	return &UnsealedMessage{
 		Sender:  inner.Sender,
 		Payload: inner.Payload,
+		Ticket:  ticket,
 	}, nil
 }

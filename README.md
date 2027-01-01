@@ -8,7 +8,7 @@ An extreme-privacy, peer-to-peer encrypted communication and private Web3 deskto
 - **Encrypted Group Channels** — Epoch-based group encryption with member-only epoch rotation and revoked-member isolation.
 - **Private Web3 & DeFi** — Decoupled primary EOA vs **ERC-5564** stealth keys, `go-ethereum` **EIP-1559** signing, HTTPS/Tor Private Mempool broadcast, stealth sweep signing, local UTXO shielded simulator, and EIP-1186 MPT verification.
 
-> **Status:** under active development, with no external security audit. Starting with v0.1.2, [releases](https://github.com/telcoray/descord/releases) are built from this Go version. v0.1.0 and v0.1.1 are the earlier Rust version, kept on the [`archive/rust`](https://github.com/telcoray/descord/tree/archive/rust) branch. They cannot chat with this version, and their vaults cannot be opened by it. Connections between different networks are still being tested.
+> **Status:** under active development, with no external security audit. Starting with v0.1.2, [releases](https://github.com/telcoray/descord/releases) are built from this Go version. v0.1.0 and v0.1.1 are the earlier Rust version, kept on the [`archive/rust`](https://github.com/telcoray/descord/tree/archive/rust) branch. They cannot chat with this version, and their vaults cannot be opened by it. Direct connections between two home networks have been tested successfully; connections through a relay have been tested only on one computer.
 
 ---
 
@@ -16,7 +16,9 @@ An extreme-privacy, peer-to-peer encrypted communication and private Web3 deskto
 
 ```text
 ├── main.go                     # Wails v2 desktop entrypoint (embeds client/dist)
-├── app.go                      # Bound Wails RPC methods, ACK handler & background retry/chaff worker
+├── app.go                      # Bound Wails RPC methods, ACK handler & background workers
+├── delivery.go                 # Background delivery of queued messages and group packets
+├── build/                      # App icon
 ├── cmd/descord-relay/          # Standalone blind circuit-relay-v2 server for NAT traversal
 ├── internal/
 │   ├── crypto/                 # Ed25519/X25519 identity, Argon2id vault, X3DH + Double Ratchet, Sealed Sender, Groups
@@ -73,7 +75,9 @@ To check an existing file: `.\scripts\build-release.ps1 -Check path\to\file.exe`
 
 ## Connecting Across Home Networks (Relay)
 
-Two computers behind home routers often cannot reach each other directly. A relay with a public IP helps them connect, and forwards messages when no direct path exists. It cannot read them, but it sees the IP addresses of the peers and when they communicate. No relay is configured by default.
+**You may not need a relay.** It is enough that one of the two computers can be reached from the internet, which is often the case when the router has a public IP and supports UPnP. Try without a relay first. The person behind the closed router should write first, or wait about a minute after both have added each other.
+
+If neither computer can be reached, a relay with a public IP helps them connect, and forwards messages when no direct path exists. It cannot read them, but it sees the IP addresses of the peers and when they communicate. No relay is configured by default.
 
 **1. Start the relay** on a server with a public IP, with port 4001 open for both TCP and UDP:
 
@@ -81,7 +85,7 @@ Two computers behind home routers often cannot reach each other directly. A rela
 go run ./cmd/descord-relay -port 4001
 ```
 
-It prints its addresses. If they show a private IP, replace it with the public one. A relay on a home network does not work, because only public addresses are added to invites.
+It prints its addresses. If they show a private IP, replace it with the public one. On a home network this works only if the router has a public IP and forwards port 4001 (TCP and UDP) to the computer that runs the relay.
 
 The relay identity is stored in `relay.key`, in the folder it is started from. Keep this file private, and keep it across restarts: a new key changes the relay address.
 
@@ -115,7 +119,7 @@ cd client && npm run build
 | Area | Implemented Today | Known Limitations / Planned |
 | --- | --- | --- |
 | **1:1 & Group E2EE** | Argon2id cached vault, multi-session X3DH + Double Ratchet (`MaxSkip=1000`), Sealed Sender with strict `peer_id` & key-pinning checks, explicit `AckOK`/`AckRetry`/`AckReject`, lost-ACK dedup, offline retry queue, periodic cover chaff | No multi-device sync yet; messages to offline contacts are delivered only while both apps are open; offline group members miss messages and key changes |
-| **P2P Transport** | `go-libp2p` QUIC/TCP, BLAKE3 deterministic port, Kademlia DHT discovery, `WithAllowLimitedConn` circuit-relay-v2 + included `cmd/descord-relay`, Tor SOCKS5 for `.onion`/TCP | **Public DHT IP visibility:** anyone who knows your libp2p PeerID can query the public DHT to look up advertised IPs; `libp2p://` QUIC does not route over Tor SOCKS5 yet; connecting across home networks usually requires a relay, and has not been tested on real networks yet; each relayed connection is limited to 128 KB or 2 minutes, then reopened |
+| **P2P Transport** | `go-libp2p` QUIC/TCP, BLAKE3 deterministic port, Kademlia DHT discovery, `WithAllowLimitedConn` circuit-relay-v2 + included `cmd/descord-relay`, Tor SOCKS5 for `.onion`/TCP | **Public DHT IP visibility:** anyone who knows your libp2p PeerID can query the public DHT to look up advertised IPs; `libp2p://` QUIC does not route over Tor SOCKS5 yet; when neither computer can be reached from the internet, a relay is required, and this has not been tested on real networks yet; each relayed connection is limited to 128 KB or 2 minutes, then reopened |
 | **Web3 & Stealth** | Decoupled primary EOA vs ERC-5564 stealth keys, EIP-1559 signing, HTTPS/Tor Private Mempool broadcast, stealth sweep signing, off-chain in-chat stealth notices | No background on-chain stealth scanner daemon yet |
 | **Shielded Pool & Light Client** | Local UTXO commitment/nullifier simulator, depth-20 Merkle root, ABI calldata encoders, EIP-1186 MPT proof-chain check | Shielded swaps are local simulation only (no live ZK prover/contracts yet); EIP-1186 checks against RPC-supplied `stateRoot` |
 

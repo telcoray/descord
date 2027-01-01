@@ -22,7 +22,7 @@ export interface StoredContact {
   added_at: string;
 }
 
-export type MessageDeliveryStatus = "queued" | "sent" | "failed";
+export type MessageDeliveryStatus = "sending" | "queued" | "sent" | "failed";
 
 export interface StoredMessage {
   id: string;
@@ -148,6 +148,7 @@ type WailsAppBindings = Record<string, (...args: unknown[]) => Promise<unknown>>
 
 interface WailsRuntime {
   EventsOn: (eventName: string, callback: (...data: unknown[]) => void) => () => void;
+  WindowSetTitle?: (title: string) => void;
 }
 
 declare global {
@@ -182,6 +183,10 @@ function listenDesktopEvent<T>(
   });
 }
 
+export function setWindowTitle(title: string) {
+  window.runtime?.WindowSetTitle?.(title);
+}
+
 export const rustCore = {
   vaultExists: () => callGo<boolean>("VaultExists"),
   createVault: (passphrase: string, displayName?: string) =>
@@ -190,8 +195,14 @@ export const rustCore = {
     callGo<PeerIdentity>("UnlockVault", passphrase),
   getIdentity: () => callGo<PeerIdentity>("GetIdentity"),
   exportContactTicket: () => callGo<ContactTicket>("ExportContactTicket"),
-  importContactTicket: (ticket: ContactTicket) =>
-    callGo<StoredContact>("ImportContactTicket", ticket),
+  exportInviteCode: () => callGo<string>("ExportInviteCode"),
+  importInviteCode: (code: string) =>
+    callGo<StoredContact>("ImportInviteCode", code),
+  listMessageRequests: () => callGo<StoredContact[]>("ListMessageRequests"),
+  acceptMessageRequest: (peerId: string) =>
+    callGo<StoredContact>("AcceptMessageRequest", peerId),
+  deleteMessageRequest: (peerId: string) =>
+    callGo<void>("DeleteMessageRequest", peerId),
   listContacts: () => callGo<StoredContact[]>("ListContacts"),
   getMessages: (peerId: string) => callGo<StoredMessage[]>("GetMessages", peerId),
   sendP2pMessage: (peerId: string, content: string) =>
